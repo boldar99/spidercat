@@ -32,6 +32,34 @@ def normalize_edge(edge: tuple) -> GraphEdge:
     return ed(int(u), int(v))
 
 
+def format_polynomial_terms(
+    exp_coeffs: Sequence[tuple[int, int | float]],
+    var: str = "p",
+) -> str:
+    """
+    Formats a sequence of `(exponent, coefficient)` pairs into a human-readable
+    polynomial string like `'10p^3 + 100p^4'` or `'235 + 1977p'`.
+    Zero coefficients are omitted; returns `'0'` if all coefficients are zero.
+    """
+    terms: list[str] = []
+    for exp, c in exp_coeffs:
+        if c == 0:
+            continue
+        if isinstance(c, (np.integer,)):
+            c_val: int | float = int(c)
+        elif isinstance(c, (np.floating, float)) and float(c).is_integer():
+            c_val = int(c)
+        else:
+            c_val = c
+        if exp == 0:
+            terms.append(f"{c_val}")
+        elif exp == 1:
+            terms.append(f"{c_val}{var}")
+        else:
+            terms.append(f"{c_val}{var}^{exp}")
+    return " + ".join(terms) if terms else "0"
+
+
 def _complete_spanning_tree(G_exp: nx.Graph, F_exp: nx.Graph) -> nx.Graph:
     """
     If `F_exp` is already a single spanning tree of `G_exp`, returns a copy of `F_exp`.
@@ -503,24 +531,136 @@ class PrecomputedFaultTable:
             return arr, False
         raise ValueError(f"edge_weights must be a dict, 1D array, or 2D array; got {arr.ndim}D")
 
+    def evaluate_polynomial_matrix(
+        self,
+        edge_weights: dict | Sequence[int | float] | np.ndarray,
+        include_boundary_faults: bool = True,
+    ) -> np.ndarray:
+        """
+        Substitutes edge weights `w(e)` into the precomputed fault table to compute
+        the per-boundary-weight fault polynomials `P_k(p) = sum_{i=1}^k alpha_{k, i} p^i`
+        for `k = 1 .. L`.
+
+        Args:
+            edge_weights: Mapping `{edge: weight}`, 1D array of shape `(num_edges,)`,
+                or 2D batch array of shape `(batch_size, num_edges)`.
+            include_boundary_faults: If True (default), includes purely boundary faults
+                and pairings of internal cuts with additional boundary-edge faults.
+                If False, ignores all boundary-edge faults and counts only purely
+                internal cuts propagating to weight-`k` boundary errors.
+
+        Returns:
+            2D numpy array of shape `(L, L)` if input is a dict or 1D array, or
+            3D numpy array of shape `(batch_size, L, L)` if input is a 2D batch array.
+            Entry `[..., k - 1, i - 1]` is `alpha_{k, i}`, the total weighted multiplicity
+            of undetectable cuts of weight `i` that produce a weight-`k` boundary error
+            (zero whenever `i > k`).
+        """
+        w_batch, is_1d = self._normalize_weights_array(edge_weights)
+        batch_size = w_batch.shape[0]
+        mat = np.zeros((batch_size, self.L, self.L), dtype=w_batch.dtype)
+
+        bnd_indices = list(self.dem.boundary_edge_indices)
+
+        if include_boundary_faults:
+            # 1. Purely boundary faults: k boundary edges -> fault weight i = k, boundary weight k
+            w_bnd_all = w_batch[:, bnd_indices]
+            esp_all = _elementary_symmetric_poly_2d(w_bnd_all, self.L)
+            for k in range(1, self.L + 1):
+                mat[:, k - 1, k - 1] += esp_all[:, k]
+
+        # 2. Internal cuts (optionally paired with remaining boundary edges)
+        for cut in self.internal_cuts:
+            m_s = cut.bnd_weight
+            r = cut.num_faults
+            max_b = self.L - m_s
+            if max_b < 0:
+                continue
+
+            internal_prod = np.prod(w_batch[:, cut.edge_indices], axis=1)
+            if np.all(internal_prod == 0):
+                continue
+
+            if not include_boundary_faults or max_b == 0:
+                if 1 <= m_s <= self.L and 1 <= r <= self.L:
+                    mat[:, m_s - 1, r - 1] += internal_prod
+            else:
+                avail_cols = [bnd_indices[i] for i in cut.complement_bnd_bit_indices]
+                w_avail = w_batch[:, avail_cols]
+                esp_avail = _elementary_symmetric_poly_2d(w_avail, max_b)
+                for b in range(max_b + 1):
+                    k = m_s + b
+                    i = r + b
+                    if 1 <= k <= self.L and 1 <= i <= self.L:
+                        mat[:, k - 1, i - 1] += internal_prod * esp_avail[:, b]
+
+        return mat[0] if is_1d else mat
+
+    def evaluate_boundary_polynomials(
+        self,
+        edge_weights: dict | Sequence[int | float] | np.ndarray,
+        include_boundary_faults: bool = True,
+    ) -> dict[int, tuple[int | float, ...]]:
+        """
+        Returns `{k: (alpha_{k, 1}, ..., alpha_{k, k}) for k in 1 .. L}`, where
+        `P_k(p) = sum_{i=1}^k alpha_{k, i} p^i` is the fault polynomial for weight-`k`
+        boundary errors.
+        """
+        mat = self.evaluate_polynomial_matrix(
+            edge_weights, include_boundary_faults=include_boundary_faults
+        )
+        if mat.ndim != 2:
+            raise ValueError(
+                "evaluate_boundary_polynomials expects a single weight vector, not a 2D batch."
+            )
+        is_int = np.issubdtype(mat.dtype, np.integer)
+        result: dict[int, tuple[int | float, ...]] = {}
+        for k in range(1, self.L + 1):
+            row = mat[k - 1, :k]
+            result[k] = tuple(int(x) if is_int else float(x) for x in row)
+        return result
+
+    def format_boundary_polynomials(
+        self,
+        edge_weights: dict | Sequence[int | float] | np.ndarray,
+        var: str = "p",
+        include_boundary_faults: bool = True,
+    ) -> dict[int, str]:
+        """
+        Returns `{k: formatted_P_k_str for k in 1 .. L}`, e.g.
+        `{1: '20p', 2: '215p^2', 3: '10p^2 + 1967p^3', ...}`.
+        """
+        polys = self.evaluate_boundary_polynomials(
+            edge_weights, include_boundary_faults=include_boundary_faults
+        )
+        return {
+            k: format_polynomial_terms(
+                [(i, coeff) for i, coeff in enumerate(coeffs_k, start=1)], var=var
+            )
+            for k, coeffs_k in polys.items()
+        }
+
     def evaluate_polynomial(
         self,
         edge_weights: dict | Sequence[int | float] | np.ndarray,
         mode: Literal["boundary_weight", "fault_weight"] = "boundary_weight",
+        include_boundary_faults: bool = True,
     ) -> np.ndarray:
         """
         Substitutes edge weights `w(e)` into the precomputed fault table to compute
-        the polynomial coefficients `[c_1, c_2, ..., c_L]` for `c_1 p + c_2 p^2 + ... + c_L p^L`.
+        the aggregated polynomial coefficients `[c_1, c_2, ..., c_L]` for
+        `c_1 p + c_2 p^2 + ... + c_L p^L`.
 
         Args:
             edge_weights: Mapping `{edge: weight}`, 1D array of shape `(num_edges,)`,
                 or 2D batch array of shape `(batch_size, num_edges)`.
             mode:
-                - `"boundary_weight"` (default): `c_k` is the total number of ways to
-                  obtain a boundary error of weight `k` (from fault sets of size `<= k`).
-                - `"fault_weight"`: `c_s` accumulates contributions by the number of
-                  faulty edges `s = |F|` (`1 <= s <= L`). Note that for `L <= t`,
+                - `"boundary_weight"` (default): `c_k = sum_i alpha_{k, i}` is the total
+                  weighted multiplicity of cuts producing a boundary error of weight `k`.
+                - `"fault_weight"`: `c_i = sum_k alpha_{k, i}` accumulates contributions by
+                  the number of faulty edges `i = |F|` (`1 <= i <= L`). Note that for `L <= t`,
                   `|F| == k` for every valid fault set so both modes are identical.
+            include_boundary_faults: Passed to `evaluate_polynomial_matrix`.
 
         Returns:
             1D numpy array of shape `(L,)` if input is a dict or 1D array, or
@@ -530,62 +670,32 @@ class PrecomputedFaultTable:
         if mode not in ("boundary_weight", "fault_weight"):
             raise ValueError(f"Unknown mode: {mode!r}")
 
-        w_batch, is_1d = self._normalize_weights_array(edge_weights)
-        batch_size = w_batch.shape[0]
-        coeffs = np.zeros((batch_size, self.L), dtype=w_batch.dtype)
-
-        bnd_indices = list(self.dem.boundary_edge_indices)
-        w_bnd_all = w_batch[:, bnd_indices]
-
-        # 1. Purely boundary faults: e_1 .. e_L over all n boundary edge weights
-        esp_all = _elementary_symmetric_poly_2d(w_bnd_all, self.L)
-        coeffs[:, :] += esp_all[:, 1 : self.L + 1]
-
-        # 2. Internal cuts paired with elementary symmetric polynomials over remaining boundary edges
-        for cut in self.internal_cuts:
-            m_s = cut.bnd_weight
-            max_b = self.L - m_s
-            if max_b < 0:
-                continue
-
-            internal_prod = np.prod(w_batch[:, cut.edge_indices], axis=1)
-            if np.all(internal_prod == 0):
-                continue
-
-            if max_b == 0:
-                target_deg = m_s if mode == "boundary_weight" else cut.num_faults
-                if 1 <= target_deg <= self.L:
-                    coeffs[:, target_deg - 1] += internal_prod
-            else:
-                avail_cols = [bnd_indices[i] for i in cut.complement_bnd_bit_indices]
-                w_avail = w_batch[:, avail_cols]
-                esp_avail = _elementary_symmetric_poly_2d(w_avail, max_b)
-                for b in range(max_b + 1):
-                    target_deg = (m_s + b) if mode == "boundary_weight" else (cut.num_faults + b)
-                    if 1 <= target_deg <= self.L:
-                        coeffs[:, target_deg - 1] += internal_prod * esp_avail[:, b]
-
-        return coeffs[0] if is_1d else coeffs
+        mat = self.evaluate_polynomial_matrix(
+            edge_weights, include_boundary_faults=include_boundary_faults
+        )
+        if mode == "boundary_weight":
+            return mat.sum(axis=-1)
+        return mat.sum(axis=-2)
 
     def format_polynomial(
         self,
         edge_weights: dict | Sequence[int | float] | np.ndarray,
         var: str = "p",
         mode: Literal["boundary_weight", "fault_weight"] = "boundary_weight",
+        include_boundary_faults: bool = True,
     ) -> str:
         """
-        Evaluates and formats the fault polynomial as a string like `'32p + 43p^2 + 120p^3'`.
+        Evaluates and formats the aggregated fault polynomial as a string like
+        `'32p + 43p^2 + 120p^3'`.
         """
-        coeffs = self.evaluate_polynomial(edge_weights, mode=mode)
+        coeffs = self.evaluate_polynomial(
+            edge_weights, mode=mode, include_boundary_faults=include_boundary_faults
+        )
         if coeffs.ndim != 1:
             raise ValueError("format_polynomial expects a single weight vector, not a 2D batch.")
-        terms = []
-        for idx, c in enumerate(coeffs, start=1):
-            if c == 0:
-                continue
-            exp_str = f"{var}" if idx == 1 else f"{var}^{idx}"
-            terms.append(f"{c}{exp_str}")
-        return " + ".join(terms) if terms else "0"
+        return format_polynomial_terms(
+            [(idx, c) for idx, c in enumerate(coeffs, start=1)], var=var
+        )
 
 
 def compute_boundary_fault_table(

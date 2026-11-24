@@ -13,11 +13,13 @@ from spidercat.fault_analysis import (
     GraphEdge,
     InternalEdge,
     PrecomputedFaultTable,
+    format_polynomial_terms,
     make_boundary_edge,
 )
 from spidercat.utils import ed
 
 EdgeWeightValue = int | tuple[int, int]
+ObjectiveType = Literal["lex", "expected_faults", "capped_cost", "eval"]
 
 
 @dataclass(frozen=True)
@@ -78,7 +80,8 @@ class FlagEdgeConstraint:
 @dataclass(frozen=True)
 class WeightCandidate:
     """
-    A complete assignment of weights to all edges of `GraphDEM` and its evaluated fault polynomial.
+    A complete assignment of weights to all edges of `GraphDEM` and its evaluated
+    per-boundary-weight fault polynomials `P_k(p)` (`k = 1 .. L`).
     """
 
     coeffs: tuple[int, ...]
@@ -88,12 +91,81 @@ class WeightCandidate:
     node_choices: dict[int, dict[GraphEdge, int]]
     option_indices: tuple[int, ...]
     score: float
+    poly_matrix: np.ndarray
+    boundary_polynomials: dict[int, tuple[int, ...]]
+    boundary_polynomial_strs: dict[int, str]
+    objective: str = "lex"
+    cost_polynomial_str: str = ""
+
+    def format_boundary_polynomials(self) -> str:
+        """Returns a multi-line string listing `P_k(p)` for each boundary weight `k = 1 .. L`."""
+        return "\n".join(
+            f"P_{k}(p) = {poly_s}" for k, poly_s in self.boundary_polynomial_strs.items()
+        )
 
     def __repr__(self) -> str:
-        return (
-            f"WeightCandidate(polynomial={self.polynomial_str!r}, "
-            f"coeffs={self.coeffs}, score={self.score:.6g})"
+        polys_summary = "; ".join(
+            f"P_{k}={s}" for k, s in self.boundary_polynomial_strs.items()
         )
+        return (
+            f"WeightCandidate(objective={self.objective!r}, "
+            f"cost={self.cost_polynomial_str!r}, "
+            f"boundary_polys=[{polys_summary}], score={self.score:.6g})"
+        )
+
+
+def compute_expected_faults_polynomial(poly_matrix: np.ndarray) -> np.ndarray:
+    """
+    Computes the expected-number-of-faults polynomial
+    `E(p) = sum_{k=1}^L k * P_k(p) = sum_{i=1}^L (sum_{k=i}^L k * alpha_{k, i}) p^i`.
+
+    Args:
+        poly_matrix: Array of shape `(L, L)` or `(batch_size, L, L)` where entry
+            `[..., k - 1, i - 1]` is `alpha_{k, i}` (coefficient of `p^i` in `P_k(p)`).
+
+    Returns:
+        Array of shape `(L,)` or `(batch_size, L)` where entry `[..., i - 1]` is the
+        coefficient of `p^i` in `E(p)`.
+    """
+    arr = np.asarray(poly_matrix)
+    L = arr.shape[-1]
+    ks = np.arange(1, L + 1, dtype=arr.dtype)
+    return np.tensordot(arr, ks, axes=([-2], [0]))
+
+
+def compute_capped_cost_polynomial(
+    poly_matrix: np.ndarray,
+    t: int,
+) -> tuple[tuple[int, ...], np.ndarray]:
+    """
+    Computes the expected capped cost polynomial
+    `C(p) = sum_{k=1}^L P_k(p) / p^{min(t, k)} = sum_{k=1}^L sum_{i=1}^k alpha_{k, i} p^{i - min(t, k)}`.
+
+    Args:
+        poly_matrix: Array of shape `(L, L)` or `(batch_size, L, L)`.
+        t: Cat-state preparation distance `t >= 1`.
+
+    Returns:
+        `(exponents, coeffs)` where `exponents = (e_min, ..., e_max)` in ascending order
+        and `coeffs` has shape `(len(exponents),)` or `(batch_size, len(exponents))`.
+    """
+    if t is None or t < 1:
+        raise ValueError(f"t must be an integer >= 1 for capped_cost, got {t!r}")
+    arr = np.asarray(poly_matrix)
+    L = arr.shape[-1]
+    e_min = 1 - min(t, L)
+    e_max = max(0, L - t)
+    num_exp = e_max - e_min + 1
+    exponents = tuple(range(e_min, e_max + 1))
+
+    out_shape = arr.shape[:-2] + (num_exp,)
+    out = np.zeros(out_shape, dtype=arr.dtype)
+    for k in range(1, L + 1):
+        cap = min(t, k)
+        for i in range(1, k + 1):
+            exp_idx = (i - cap) - e_min
+            out[..., exp_idx] += arr[..., k - 1, i - 1]
+    return exponents, out
 
 
 def compute_polynomial_score(
@@ -102,7 +174,7 @@ def compute_polynomial_score(
     mode: Literal["expected_errors", "expected_fault_events"] = "expected_errors",
 ) -> float:
     """
-    Evaluates the scalar objective for a fault polynomial `sum_{k=1}^L c_k p^k`.
+    Evaluates the scalar objective for a 1D fault polynomial `sum_{k=1}^L c_k p^k`.
 
     Args:
         coeffs: Sequence of polynomial coefficients `[c_1, c_2, ..., c_L]`.
@@ -124,6 +196,76 @@ def compute_polynomial_score(
     else:
         raise ValueError(f"Unknown score mode: {mode!r}")
     return float(np.sum(c_arr * weights))
+
+
+def _compute_batch_scores_from_matrix(
+    poly_matrices: np.ndarray,
+    objective: ObjectiveType = "lex",
+    p: float = 1e-3,
+    t: int | None = None,
+    score_mode: Literal["expected_errors", "expected_fault_events"] = "expected_errors",
+) -> np.ndarray:
+    """
+    Computes a 1D array of scalar scores at physical error rate `p` for a batch of
+    polynomial matrices of shape `(batch_size, L, L)` (or a single `(L, L)` matrix).
+    """
+    arr = np.asarray(poly_matrices, dtype=np.float64)
+    is_single = arr.ndim == 2
+    if is_single:
+        arr = arr[np.newaxis, :, :]
+
+    L = arr.shape[-1]
+    p_f = float(p)
+    p_powers = np.power(p_f, np.arange(1, L + 1, dtype=np.float64))
+
+    if objective == "expected_faults":
+        exp_poly = compute_expected_faults_polynomial(arr)
+        scores = np.sum(exp_poly * p_powers[np.newaxis, :], axis=1)
+    elif objective == "capped_cost":
+        if t is None:
+            raise ValueError("t must be provided when objective='capped_cost'.")
+        exponents, capped_poly = compute_capped_cost_polynomial(arr, t=t)
+        exp_powers = np.power(p_f, np.asarray(exponents, dtype=np.float64))
+        scores = np.sum(capped_poly * exp_powers[np.newaxis, :], axis=1)
+    elif objective in ("lex", "eval"):
+        if score_mode == "expected_errors":
+            exp_poly = compute_expected_faults_polynomial(arr)
+            scores = np.sum(exp_poly * p_powers[np.newaxis, :], axis=1)
+        elif score_mode == "expected_fault_events":
+            total_poly = arr.sum(axis=1)
+            scores = np.sum(total_poly * p_powers[np.newaxis, :], axis=1)
+        else:
+            raise ValueError(f"Unknown score mode: {score_mode!r}")
+    else:
+        raise ValueError(f"Unknown objective: {objective!r}")
+
+    return float(scores[0]) if is_single else scores  # type: ignore[return-value]
+
+
+def _format_cost_polynomial(
+    poly_matrix: np.ndarray,
+    objective: ObjectiveType,
+    t: int | None = None,
+    var: str = "p",
+) -> str:
+    """Formats the objective's resulting polynomial (or per-weight summary for `'lex'`)."""
+    L = poly_matrix.shape[-1]
+    if objective == "expected_faults":
+        c = compute_expected_faults_polynomial(poly_matrix)
+        return format_polynomial_terms([(i, c[i - 1]) for i in range(1, L + 1)], var=var)
+    if objective == "capped_cost":
+        if t is None:
+            raise ValueError("t must be provided when objective='capped_cost'.")
+        exponents, c = compute_capped_cost_polynomial(poly_matrix, t=t)
+        return format_polynomial_terms(list(zip(exponents, c)), var=var)
+    # For "lex" / "eval", format as comma-separated P_k(p) list
+    parts = []
+    for k in range(1, L + 1):
+        s = format_polynomial_terms(
+            [(i, poly_matrix[k - 1, i - 1]) for i in range(1, k + 1)], var=var
+        )
+        parts.append(f"P_{k}({var}) = {s}")
+    return "; ".join(parts)
 
 
 def _compute_batch_scores(
@@ -320,13 +462,18 @@ class WeightSpace:
         option_indices: Sequence[int],
         coeffs: Sequence[int] | np.ndarray | None = None,
         effective_weights: np.ndarray | None = None,
+        poly_matrix: np.ndarray | None = None,
+        objective: ObjectiveType = "lex",
+        t: int | None = None,
         p: float = 1e-3,
         score_mode: Literal["expected_errors", "expected_fault_events"] = "expected_errors",
         poly_mode: Literal["boundary_weight", "fault_weight"] = "boundary_weight",
+        include_boundary_faults: bool = True,
     ) -> WeightCandidate:
         """
-        Constructs a full `WeightCandidate` (including tuple weights `(w_a, w_b)` for flag edges)
-        from an `option_indices` assignment.
+        Constructs a full `WeightCandidate` (including per-boundary-weight polynomials
+        `P_k(p)` and tuple weights `(w_a, w_b)` for flag edges) from an `option_indices`
+        assignment.
         """
         opt_tuple = tuple(int(x) for x in option_indices)
         if effective_weights is None:
@@ -334,21 +481,41 @@ class WeightSpace:
         else:
             effective_weights = np.asarray(effective_weights, dtype=np.int64)
 
+        if poly_matrix is None:
+            poly_matrix_arr = np.asarray(
+                table.evaluate_polynomial_matrix(
+                    effective_weights, include_boundary_faults=include_boundary_faults
+                ),
+                dtype=np.int64,
+            )
+        else:
+            poly_matrix_arr = np.asarray(poly_matrix, dtype=np.int64)
+
+        L = poly_matrix_arr.shape[-1]
+        boundary_polynomials: dict[int, tuple[int, ...]] = {
+            k: tuple(int(x) for x in poly_matrix_arr[k - 1, :k])
+            for k in range(1, L + 1)
+        }
+        boundary_polynomial_strs: dict[int, str] = {
+            k: format_polynomial_terms(
+                [(i, coeff) for i, coeff in enumerate(coeffs_k, start=1)]
+            )
+            for k, coeffs_k in boundary_polynomials.items()
+        }
+
         if coeffs is None:
-            coeffs_arr = table.evaluate_polynomial(effective_weights, mode=poly_mode)
+            coeffs_arr = (
+                poly_matrix_arr.sum(axis=-1)
+                if poly_mode == "boundary_weight"
+                else poly_matrix_arr.sum(axis=-2)
+            )
         else:
             coeffs_arr = np.asarray(coeffs, dtype=np.int64)
 
         coeffs_tuple = tuple(int(c) for c in coeffs_arr)
-
-        # Format polynomial string
-        terms = []
-        for idx, c in enumerate(coeffs_tuple, start=1):
-            if c == 0:
-                continue
-            exp_str = "p" if idx == 1 else f"p^{idx}"
-            terms.append(f"{c}{exp_str}")
-        poly_str = " + ".join(terms) if terms else "0"
+        poly_str = format_polynomial_terms(
+            [(idx, c) for idx, c in enumerate(coeffs_tuple, start=1)]
+        )
 
         # Build node_choices and edge_weights (with tuples for flag edges)
         node_choices: dict[int, dict[GraphEdge, int]] = {}
@@ -367,7 +534,13 @@ class WeightSpace:
             else:
                 edge_weights[e] = int(effective_weights[idx])
 
-        score = compute_polynomial_score(coeffs_tuple, p=p, mode=score_mode)
+        score = float(
+            _compute_batch_scores_from_matrix(
+                poly_matrix_arr, objective=objective, p=p, t=t, score_mode=score_mode
+            )
+        )
+        cost_poly_str = _format_cost_polynomial(poly_matrix_arr, objective=objective, t=t)
+
         return WeightCandidate(
             coeffs=coeffs_tuple,
             polynomial_str=poly_str,
@@ -376,6 +549,11 @@ class WeightSpace:
             node_choices=node_choices,
             option_indices=opt_tuple,
             score=score,
+            poly_matrix=poly_matrix_arr,
+            boundary_polynomials=boundary_polynomials,
+            boundary_polynomial_strs=boundary_polynomial_strs,
+            objective=objective,
+            cost_polynomial_str=cost_poly_str,
         )
 
 
@@ -551,16 +729,172 @@ def build_weight_space(
     )
 
 
+def _validate_objective(
+    objective: ObjectiveType,
+    t: int | None,
+    *,
+    include_boundary_faults: bool = True,
+    fix_boundary_weight_one: bool = True,
+) -> None:
+    if objective not in ("lex", "expected_faults", "capped_cost", "eval"):
+        raise ValueError(
+            f"Unknown objective: {objective!r}. "
+            "Expected one of 'lex', 'expected_faults', 'capped_cost', 'eval'."
+        )
+    if objective == "capped_cost" and (t is None or t < 1):
+        raise ValueError(
+            f"objective='capped_cost' requires distance t >= 1, got t={t!r}."
+        )
+    if not include_boundary_faults and not fix_boundary_weight_one:
+        raise ValueError(
+            "include_boundary_faults=False requires fix_boundary_weight_one=True "
+            "(otherwise boundary weights are unconstrained)."
+        )
+
+
+def _matrix_lex_tuple(poly_matrix: np.ndarray) -> tuple:
+    """
+    Returns `(P_1, P_2, ..., P_L)` as a nested tuple where each `P_k` is
+    `(alpha_{k, 1}, ..., alpha_{k, k})` ordered by increasing powers of `p`.
+    """
+    is_int = np.issubdtype(poly_matrix.dtype, np.integer)
+    L = poly_matrix.shape[-1]
+    return tuple(
+        tuple(int(x) if is_int else float(x) for x in poly_matrix[k - 1, :k])
+        for k in range(1, L + 1)
+    )
+
+
 def _compare_SortKey(
-    coeffs: tuple[int, ...],
+    poly_matrix: np.ndarray,
     score: float,
-    objective: Literal["lex", "eval"] = "lex",
+    objective: ObjectiveType = "lex",
+    t: int | None = None,
 ) -> tuple:
+    """
+    Builds the comparison tuple for sorting/minimizing candidates under `objective`:
+    - `"lex"`: Lexicographic over `(P_1, P_2, ..., P_L)`, each ordered by increasing
+      powers of `p` (`alpha_{k, 1}, ..., alpha_{k, k}`).
+    - `"expected_faults"`: Lexicographic over `sum_{k=1}^L k * P_k(p)` by increasing
+      powers of `p`.
+    - `"capped_cost"`: Lexicographic over `sum_{k=1}^L P_k(p) / p^{min(t, k)}` by
+      increasing exponents `i - min(t, k)`.
+    - `"eval"`: Scalar `score` at `p`, breaking ties by `"lex"`.
+    """
+    is_int = np.issubdtype(poly_matrix.dtype, np.integer)
     if objective == "lex":
-        return (coeffs, score)
-    elif objective == "eval":
-        return (score, coeffs)
+        return (_matrix_lex_tuple(poly_matrix), score)
+    if objective == "expected_faults":
+        c = compute_expected_faults_polynomial(poly_matrix)
+        c_tup = tuple(int(x) if is_int else float(x) for x in c)
+        return (c_tup, score)
+    if objective == "capped_cost":
+        assert t is not None
+        _, c = compute_capped_cost_polynomial(poly_matrix, t=t)
+        c_tup = tuple(int(x) if is_int else float(x) for x in c)
+        return (c_tup, score)
+    if objective == "eval":
+        return (score, _matrix_lex_tuple(poly_matrix))
     raise ValueError(f"Unknown objective: {objective!r}")
+
+
+# =============================================================================
+# 0. Unoptimized Baseline (matches legacy CatStateExtractor)
+# =============================================================================
+
+
+def baseline_weight_candidate(
+    table: PrecomputedFaultTable,
+    *,
+    objective: ObjectiveType = "lex",
+    t: int | None = None,
+    p: float = 1e-3,
+    score_mode: Literal["expected_errors", "expected_fault_events"] = "expected_errors",
+    poly_mode: Literal["boundary_weight", "fault_weight"] = "boundary_weight",
+    include_boundary_faults: bool = True,
+) -> WeightCandidate:
+    """
+    Constructs the unoptimized baseline `WeightCandidate` matching the default
+    `CatStateExtractor` heuristic (no weight optimization):
+
+    - Every boundary edge `(node, "boundary")` has weight `1` (the wire continues
+      to the boundary) and the other outgoing edge has weight `2`.
+    - Every non-tree flag edge `(u, v) in G_exp \\ F_exp` gets weight `2` from each
+      incident node when possible (so `(2, 2)`, effective weight `4`).
+    - At internal degree-3 tree splits (and the root), the child with the smaller
+      minimum leaf-distance in `F_exp` inherits the wire (weight `1`) and the deeper
+      child spawns a CNOT (weight `2`); root never uses `(3, 0)` / `(0, 3)`.
+
+    Evaluates `P_k(p)` and the requested `objective` cost polynomial so it can be
+    compared directly against `exhaustive_weight_search`, `greedy_weight_search`,
+    and `simulated_annealing_weight_search`.
+    """
+    _validate_objective(objective, t)
+    space = build_weight_space(
+        table,
+        fix_boundary_weight_one=True,
+        allow_root_3_0=False,
+    )
+    F_exp = table.dem.F_exp
+    root = table.dem.root
+
+    # Compute min leaf-distance depth exactly like CatStateExtractor._compute_depth
+    depths: dict[int, float] = {}
+
+    def _compute_depth(node: int, parent: int | None) -> float:
+        children = [nbr for nbr in F_exp.neighbors(node) if nbr != parent]
+        if not children:
+            depths[node] = 0
+            return 0
+        min_d = min(1 + _compute_depth(c, node) for c in children)
+        depths[node] = min_d
+        return min_d
+
+    _compute_depth(root, None)
+
+    non_tree_edges = {table.dem.edges[idx] for idx in table.dem.non_tree_edge_indices}
+
+    opts: list[int] = []
+    for d in space.decisions:
+        if d.is_locked:
+            opts.append(0)
+            continue
+
+        e0, e1 = d.out_edges
+        e0_is_flag = e0 in non_tree_edges
+        e1_is_flag = e1 in non_tree_edges
+
+        if e0_is_flag and not e1_is_flag:
+            # Flag edge gets weight 2, tree edge gets weight 1 -> (2, 1)
+            target = (2, 1)
+        elif e1_is_flag and not e0_is_flag:
+            # Tree edge gets weight 1, flag edge gets weight 2 -> (1, 2)
+            target = (1, 2)
+        elif not e0_is_flag and not e1_is_flag and e0[1] != "boundary" and e1[1] != "boundary":
+            # Two tree children: match CatStateExtractor._process_unweighted_node
+            # (sort by depth descending; children[-1] is primary with weight 1)
+            c0 = e0[1] if e0[0] == d.node else e0[0]
+            c1 = e1[1] if e1[0] == d.node else e1[0]
+            # If depths[c0] > depths[c1], c0 is secondary (2) and c1 is primary (1).
+            # If tied, sorted([c0, c1]) puts c1 last -> c1 is primary (1), c0 is (2).
+            target = (2, 1) if depths.get(c0, 0) >= depths.get(c1, 0) else (1, 2)
+        else:
+            target = d.options[0]
+
+        opt_idx = d.options.index(target) if target in d.options else 0
+        opts.append(opt_idx)
+
+    opts = space.repair_option_indices(opts)
+    return space.build_candidate(
+        table=table,
+        option_indices=opts,
+        objective=objective,
+        t=t,
+        p=p,
+        score_mode=score_mode,
+        poly_mode=poly_mode,
+        include_boundary_faults=include_boundary_faults,
+    )
 
 
 # =============================================================================
@@ -573,18 +907,20 @@ def exhaustive_weight_search(
     *,
     fix_boundary_weight_one: bool = True,
     allow_root_3_0: bool = True,
-    objective: Literal["lex", "eval"] = "lex",
+    objective: ObjectiveType = "lex",
+    t: int | None = None,
     p: float = 1e-3,
     score_mode: Literal["expected_errors", "expected_fault_events"] = "expected_errors",
     poly_mode: Literal["boundary_weight", "fault_weight"] = "boundary_weight",
+    include_boundary_faults: bool = True,
     batch_size: int = 4096,
     max_results: int | None = None,
 ) -> list[WeightCandidate]:
     """
     Enumerates all valid weight choices across the root and degree-3 green nodes
     (enforcing that every flag edge has at least one 2, i.e., weight 3 or 4),
-    evaluates all fault polynomials in fast vectorized batches, and returns the
-    candidates sorted from best to worst.
+    evaluates all per-boundary-weight fault polynomials `P_k(p)` in fast vectorized
+    batches, and returns the candidates sorted from best to worst.
 
     Args:
         table: `PrecomputedFaultTable` for `(G_exp, F_exp, root)`.
@@ -593,19 +929,32 @@ def exhaustive_weight_search(
             also explores swapping `(1, 2)` on `is_mark` nodes.
         allow_root_3_0: If True (default), allows root out-edge weights `(2, 1), (1, 2), (3, 0), (0, 3)`.
             If False, restricts root to `(2, 1)` and `(1, 2)`.
-        objective: Sorting criterion:
-            - `"lex"` (default): Sorts lexicographically by `(c_1, c_2, ..., c_L)` first
-              (prioritizing lower powers of `p`), breaking ties by `score`.
+        objective: Sorting / cost criterion:
+            - `"lex"` (default): Lexicographic over `(P_1, P_2, ..., P_L)` (each `P_k(p)`
+              ordered by increasing powers of `p`).
+            - `"expected_faults"`: Lexicographic over `sum_{k=1}^L k * P_k(p)` by
+              increasing powers of `p`.
+            - `"capped_cost"`: Lexicographic over `sum_{k=1}^L P_k(p) / p^{min(t, k)}`
+              by increasing exponents (requires `t`).
             - `"eval"`: Sorts by scalar `score` at error probability `p`.
+        t: Cat-state preparation distance (required when `objective="capped_cost"`).
         p: Target physical error rate `p` used to compute `candidate.score` (default `1e-3`).
-        score_mode: `"expected_errors"` (`sum k c_k p^k`) or `"expected_fault_events"` (`sum c_k p^k`).
-        poly_mode: Passed to `table.evaluate_polynomial` (`"boundary_weight"` or `"fault_weight"`).
-        batch_size: Number of weight vectors evaluated per vectorized `evaluate_polynomial` call.
+        score_mode: Scalar tie-break / `"eval"` mode (`"expected_errors"` or `"expected_fault_events"`).
+        poly_mode: Passed to legacy `candidate.coeffs` aggregation (`"boundary_weight"` or `"fault_weight"`).
+        include_boundary_faults: If False, ignores all boundary-edge faults and counts
+            only purely internal cuts propagating out (requires `fix_boundary_weight_one=True`).
+        batch_size: Number of weight vectors evaluated per vectorized batch call.
         max_results: Optional cap on the number of top candidates returned (`None` returns all).
 
     Returns:
         List of `WeightCandidate` objects sorted from best to worst.
     """
+    _validate_objective(
+        objective,
+        t,
+        include_boundary_faults=include_boundary_faults,
+        fix_boundary_weight_one=fix_boundary_weight_one,
+    )
     space = build_weight_space(
         table,
         fix_boundary_weight_one=fix_boundary_weight_one,
@@ -613,7 +962,7 @@ def exhaustive_weight_search(
     )
 
     all_opt_tuples: list[tuple[int, ...]] = []
-    all_coeffs_list: list[np.ndarray] = []
+    all_mats_list: list[np.ndarray] = []
     all_eff_weights_list: list[np.ndarray] = []
 
     iterator = space.iter_valid_option_indices()
@@ -623,26 +972,27 @@ def exhaustive_weight_search(
             break
         opt_batch = np.asarray(chunk, dtype=np.int64)
         w_batch = space.option_indices_to_effective_weights(opt_batch)
-        coeffs_batch = table.evaluate_polynomial(w_batch, mode=poly_mode)
+        mats_batch = table.evaluate_polynomial_matrix(
+            w_batch, include_boundary_faults=include_boundary_faults
+        )
 
         all_opt_tuples.extend(chunk)
         all_eff_weights_list.append(w_batch)
-        all_coeffs_list.append(coeffs_batch)
+        all_mats_list.append(mats_batch)
 
     if not all_opt_tuples:
         return []
 
     full_eff_weights = np.vstack(all_eff_weights_list)
-    full_coeffs = np.vstack(all_coeffs_list)
-    full_scores = _compute_batch_scores(full_coeffs, p=p, mode=score_mode)
+    full_mats = np.concatenate(all_mats_list, axis=0)
+    full_scores = _compute_batch_scores_from_matrix(
+        full_mats, objective=objective, p=p, t=t, score_mode=score_mode
+    )
 
-    # Sort indices before materializing full dictionaries if max_results is set
     num_total = len(all_opt_tuples)
-    coeffs_tuples = [tuple(int(x) for x in row) for row in full_coeffs]
-
     sorted_indices = sorted(
         range(num_total),
-        key=lambda i: _compare_SortKey(coeffs_tuples[i], float(full_scores[i]), objective),
+        key=lambda i: _compare_SortKey(full_mats[i], float(full_scores[i]), objective, t=t),
     )
     if max_results is not None:
         sorted_indices = sorted_indices[:max_results]
@@ -653,11 +1003,14 @@ def exhaustive_weight_search(
             space.build_candidate(
                 table=table,
                 option_indices=all_opt_tuples[i],
-                coeffs=coeffs_tuples[i],
                 effective_weights=full_eff_weights[i],
+                poly_matrix=full_mats[i],
+                objective=objective,
+                t=t,
                 p=p,
                 score_mode=score_mode,
                 poly_mode=poly_mode,
+                include_boundary_faults=include_boundary_faults,
             )
         )
     return results
@@ -725,30 +1078,30 @@ def greedy_weight_search(
     *,
     fix_boundary_weight_one: bool = True,
     allow_root_3_0: bool = True,
-    objective: Literal["lex", "eval"] = "lex",
+    objective: ObjectiveType = "lex",
+    t: int | None = None,
     p: float = 1e-3,
     score_mode: Literal["expected_errors", "expected_fault_events"] = "expected_errors",
     poly_mode: Literal["boundary_weight", "fault_weight"] = "boundary_weight",
+    include_boundary_faults: bool = True,
     polish: bool = True,
 ) -> WeightCandidate:
     """
     Constructs a weight assignment greedily by always picking the choice at each node
-    that reduces the undetectable boundary error polynomial the most, followed by
-    steepest-descent local polishing.
+    that reduces the objective over the per-boundary-weight polynomials `P_k(p)` the most,
+    followed by steepest-descent local polishing.
 
-    How it works:
-    1. Initializes `is_mark` nodes to the heuristic `(boundary=1, internal=2)` and
-       undecided internal green nodes to neutral fractional weights `(1.5, 1.5)`
-       (so undecided flag edges start at `1.5 + 1.5 = 3.0` or `2.0 + 1.5 = 3.5`).
-    2. Sweeps through the decision nodes in BFS order from the root; at each node,
-       evaluates all valid options (respecting the flag-edge constraint that at least
-       one side of every flag edge has weight 2) and locks in the option that minimizes
-       the error polynomial.
-    3. If `polish=True` (default), performs coordinate-descent local search over all
-       valid 1-node flips (and coupled 2-node flag swaps `(2, 1) <-> (1, 2)`),
-       evaluating the entire neighborhood in a single vectorized batch call at each
-       iteration until a local optimum is reached.
+    Supports `objective` in `{"lex", "expected_faults", "capped_cost", "eval"}`
+    (pass `t` when `objective="capped_cost"`).
+    Set `include_boundary_faults=False` to ignore boundary-edge faults and optimize
+    only purely internal cuts (requires `fix_boundary_weight_one=True`).
     """
+    _validate_objective(
+        objective,
+        t,
+        include_boundary_faults=include_boundary_faults,
+        fix_boundary_weight_one=fix_boundary_weight_one,
+    )
     space = build_weight_space(
         table,
         fix_boundary_weight_one=fix_boundary_weight_one,
@@ -818,25 +1171,35 @@ def greedy_weight_search(
             continue
 
         cand_weights = np.vstack([_build_partial_weights(d_idx, opt) for opt in valid_opts])
-        cand_coeffs = table.evaluate_polynomial(cand_weights, mode=poly_mode)
-        cand_scores = _compute_batch_scores(cand_coeffs, p=p, mode=score_mode)
+        cand_mats = table.evaluate_polynomial_matrix(
+            cand_weights, include_boundary_faults=include_boundary_faults
+        )
+        cand_scores = _compute_batch_scores_from_matrix(
+            cand_mats, objective=objective, p=p, t=t, score_mode=score_mode
+        )
 
         best_local_i = min(
             range(len(valid_opts)),
             key=lambda i: _compare_SortKey(
-                tuple(float(x) for x in cand_coeffs[i]),  # type: ignore[arg-type]
+                cand_mats[i],
                 float(cand_scores[i]),
                 objective,
+                t=t,
             ),
         )
         chosen_opts[d_idx] = valid_opts[best_local_i]
 
     current_opts = space.repair_option_indices([int(x or 0) for x in chosen_opts])
     current_eff_w = space.option_indices_to_effective_weights(current_opts)
-    current_coeffs_arr = table.evaluate_polynomial(current_eff_w, mode=poly_mode)
-    current_coeffs = tuple(int(x) for x in current_coeffs_arr)
-    current_score = compute_polynomial_score(current_coeffs, p=p, mode=score_mode)
-    current_key = _compare_SortKey(current_coeffs, current_score, objective)
+    current_mat = table.evaluate_polynomial_matrix(
+        current_eff_w, include_boundary_faults=include_boundary_faults
+    )
+    current_score = float(
+        _compute_batch_scores_from_matrix(
+            current_mat, objective=objective, p=p, t=t, score_mode=score_mode
+        )
+    )
+    current_key = _compare_SortKey(current_mat, current_score, objective, t=t)
 
     # Phase 2: Iterative steepest-descent coordinate polish
     if polish and space.num_free_decisions > 0:
@@ -846,15 +1209,18 @@ def greedy_weight_search(
                 break
             nb_batch = np.asarray(neighbors, dtype=np.int64)
             nb_eff_w = space.option_indices_to_effective_weights(nb_batch)
-            nb_coeffs = table.evaluate_polynomial(nb_eff_w, mode=poly_mode)
-            nb_scores = _compute_batch_scores(nb_coeffs, p=p, mode=score_mode)
+            nb_mats = table.evaluate_polynomial_matrix(
+                nb_eff_w, include_boundary_faults=include_boundary_faults
+            )
+            nb_scores = _compute_batch_scores_from_matrix(
+                nb_mats, objective=objective, p=p, t=t, score_mode=score_mode
+            )
 
             best_nb_i = -1
             best_nb_key = current_key
             for i in range(len(neighbors)):
-                c_tup = tuple(int(x) for x in nb_coeffs[i])
                 sc = float(nb_scores[i])
-                k = _compare_SortKey(c_tup, sc, objective)
+                k = _compare_SortKey(nb_mats[i], sc, objective, t=t)
                 if k < best_nb_key:
                     best_nb_key = k
                     best_nb_i = i
@@ -864,18 +1230,21 @@ def greedy_weight_search(
 
             current_opts = list(neighbors[best_nb_i])
             current_eff_w = nb_eff_w[best_nb_i]
-            current_coeffs = tuple(int(x) for x in nb_coeffs[best_nb_i])
+            current_mat = nb_mats[best_nb_i]
             current_score = float(nb_scores[best_nb_i])
             current_key = best_nb_key
 
     return space.build_candidate(
         table=table,
         option_indices=current_opts,
-        coeffs=current_coeffs,
         effective_weights=current_eff_w,
+        poly_matrix=current_mat,
+        objective=objective,
+        t=t,
         p=p,
         score_mode=score_mode,
         poly_mode=poly_mode,
+        include_boundary_faults=include_boundary_faults,
     )
 
 
@@ -905,10 +1274,12 @@ def simulated_annealing_weight_search(
     init_candidate: WeightCandidate | None = None,
     fix_boundary_weight_one: bool = True,
     allow_root_3_0: bool = True,
-    objective: Literal["lex", "eval"] = "lex",
+    objective: ObjectiveType = "lex",
+    t: int | None = None,
     p: float = 1e-3,
     score_mode: Literal["expected_errors", "expected_fault_events"] = "expected_errors",
     poly_mode: Literal["boundary_weight", "fault_weight"] = "boundary_weight",
+    include_boundary_faults: bool = True,
     num_steps: int = 1000,
     T_init: float | None = None,
     T_final: float | None = None,
@@ -920,30 +1291,21 @@ def simulated_annealing_weight_search(
     and performs Simulated Annealing where each step swaps the two outgoing weights at
     a randomly chosen node (preserving the flag-edge constraint `w(f) in {3, 4}`).
 
-    Details of the Simulated Annealing loop:
-    1. **Initialization**:
-       - Starts from `init_candidate` if provided, or runs `greedy_weight_search`
-         (without local polish so SA can explore freely from the constructive greedy point,
-         while also evaluating the polished greedy solution so `best_candidate` is never
-         worse than polished greedy).
-    2. **Move Proposal (Swap Two Outputs)**:
-       - At each step, selects a random unlocked decision node `v` and swaps its two
-         outgoing edge weights `(2, 1) <-> (1, 2)` (or picks another root split).
-       - If swapping `v` alone would give `(1, 1)` on an incident flag edge `(v, u)`,
-         automatically couples the swap with node `u` so the flag edge transitions
-         `(2, 1) <-> (1, 2)` (keeping total flag weight 3).
-    3. **Energy & Cooling Schedule**:
-       - Uses the expected boundary error rate `E(w) = compute_polynomial_score(coeffs, p)`
-         as the energy function (normalized by `p` for numerical scale stability).
-       - Auto-calibrates `T_init` from the median positive `|Delta E|` of initial neighbor
-         moves if `T_init is None`, and cools geometrically to `T_final = 1e-3 * T_init`.
-       - Accepts improving moves (`Delta E <= 0`) always, and uphill moves (`Delta E > 0`)
-         with Metropolis probability `exp(-Delta E / T)`.
+    Supports `objective` in `{"lex", "expected_faults", "capped_cost", "eval"}`
+    (pass `t` when `objective="capped_cost"`).
+    Set `include_boundary_faults=False` to ignore boundary-edge faults and optimize
+    only purely internal cuts (requires `fix_boundary_weight_one=True`).
 
     Returns:
         `WeightCandidate` (best found) by default, or `SimulatedAnnealingResult` if
         `return_history=True`.
     """
+    _validate_objective(
+        objective,
+        t,
+        include_boundary_faults=include_boundary_faults,
+        fix_boundary_weight_one=fix_boundary_weight_one,
+    )
     rng = np.random.default_rng(seed)
     space = build_weight_space(
         table,
@@ -959,9 +1321,11 @@ def simulated_annealing_weight_search(
             fix_boundary_weight_one=fix_boundary_weight_one,
             allow_root_3_0=allow_root_3_0,
             objective=objective,
+            t=t,
             p=p,
             score_mode=score_mode,
             poly_mode=poly_mode,
+            include_boundary_faults=include_boundary_faults,
             polish=False,
         )
         polished_greedy = greedy_weight_search(
@@ -969,9 +1333,11 @@ def simulated_annealing_weight_search(
             fix_boundary_weight_one=fix_boundary_weight_one,
             allow_root_3_0=allow_root_3_0,
             objective=objective,
+            t=t,
             p=p,
             score_mode=score_mode,
             poly_mode=poly_mode,
+            include_boundary_faults=include_boundary_faults,
             polish=True,
         )
     else:
@@ -980,20 +1346,32 @@ def simulated_annealing_weight_search(
 
     curr_opts = list(initial_candidate.option_indices)
     curr_eff_w = initial_candidate.effective_weights.copy()
-    curr_coeffs = initial_candidate.coeffs
-    curr_score = initial_candidate.score
+    curr_mat = table.evaluate_polynomial_matrix(
+        curr_eff_w, include_boundary_faults=include_boundary_faults
+    )
+    curr_score = float(
+        _compute_batch_scores_from_matrix(
+            curr_mat, objective=objective, p=p, t=t, score_mode=score_mode
+        )
+    )
 
     best_opts = list(polished_greedy.option_indices)
     best_eff_w = polished_greedy.effective_weights.copy()
-    best_coeffs = polished_greedy.coeffs
-    best_score = polished_greedy.score
-    best_key = _compare_SortKey(best_coeffs, best_score, objective)
+    best_mat = table.evaluate_polynomial_matrix(
+        best_eff_w, include_boundary_faults=include_boundary_faults
+    )
+    best_score = float(
+        _compute_batch_scores_from_matrix(
+            best_mat, objective=objective, p=p, t=t, score_mode=score_mode
+        )
+    )
+    best_key = _compare_SortKey(best_mat, best_score, objective, t=t)
 
-    curr_key = _compare_SortKey(curr_coeffs, curr_score, objective)
+    curr_key = _compare_SortKey(curr_mat, curr_score, objective, t=t)
     if curr_key < best_key:
         best_opts = list(curr_opts)
         best_eff_w = curr_eff_w.copy()
-        best_coeffs = curr_coeffs
+        best_mat = curr_mat.copy()
         best_score = curr_score
         best_key = curr_key
 
@@ -1001,11 +1379,14 @@ def simulated_annealing_weight_search(
         best_cand = space.build_candidate(
             table=table,
             option_indices=best_opts,
-            coeffs=best_coeffs,
             effective_weights=best_eff_w,
+            poly_matrix=best_mat,
+            objective=objective,
+            t=t,
             p=p,
             score_mode=score_mode,
             poly_mode=poly_mode,
+            include_boundary_faults=include_boundary_faults,
         )
         if return_history:
             return SimulatedAnnealingResult(
@@ -1023,8 +1404,12 @@ def simulated_annealing_weight_search(
         init_neighbors = _enumerate_valid_neighbor_moves(space, curr_opts)
         if init_neighbors:
             nb_w = space.option_indices_to_effective_weights(np.asarray(init_neighbors, dtype=np.int64))
-            nb_c = table.evaluate_polynomial(nb_w, mode=poly_mode)
-            nb_scores = _compute_batch_scores(nb_c, p=p, mode=score_mode)
+            nb_mats = table.evaluate_polynomial_matrix(
+                nb_w, include_boundary_faults=include_boundary_faults
+            )
+            nb_scores = _compute_batch_scores_from_matrix(
+                nb_mats, objective=objective, p=p, t=t, score_mode=score_mode
+            )
             deltas = np.abs(nb_scores - curr_score)
             pos_deltas = deltas[deltas > 0]
             if len(pos_deltas) > 0:
@@ -1086,23 +1471,28 @@ def simulated_annealing_weight_search(
             continue
 
         prop_eff_w = space.option_indices_to_effective_weights(prop_opts)
-        prop_coeffs_arr = table.evaluate_polynomial(prop_eff_w, mode=poly_mode)
-        prop_coeffs = tuple(int(x) for x in prop_coeffs_arr)
-        prop_score = compute_polynomial_score(prop_coeffs, p=p, mode=score_mode)
+        prop_mat = table.evaluate_polynomial_matrix(
+            prop_eff_w, include_boundary_faults=include_boundary_faults
+        )
+        prop_score = float(
+            _compute_batch_scores_from_matrix(
+                prop_mat, objective=objective, p=p, t=t, score_mode=score_mode
+            )
+        )
 
         delta_e = prop_score - curr_score
         if delta_e <= 0.0 or (temp > 0.0 and rng.random() < math.exp(-delta_e / temp)):
             curr_opts = prop_opts
             curr_eff_w = prop_eff_w
-            curr_coeffs = prop_coeffs
+            curr_mat = prop_mat
             curr_score = prop_score
             num_accepted += 1
 
-            prop_key = _compare_SortKey(prop_coeffs, prop_score, objective)
+            prop_key = _compare_SortKey(prop_mat, prop_score, objective, t=t)
             if prop_key < best_key:
                 best_opts = list(prop_opts)
                 best_eff_w = prop_eff_w.copy()
-                best_coeffs = prop_coeffs
+                best_mat = prop_mat.copy()
                 best_score = prop_score
                 best_key = prop_key
 
@@ -1112,11 +1502,14 @@ def simulated_annealing_weight_search(
     best_candidate = space.build_candidate(
         table=table,
         option_indices=best_opts,
-        coeffs=best_coeffs,
         effective_weights=best_eff_w,
+        poly_matrix=best_mat,
+        objective=objective,
+        t=t,
         p=p,
         score_mode=score_mode,
         poly_mode=poly_mode,
+        include_boundary_faults=include_boundary_faults,
     )
 
     if return_history:

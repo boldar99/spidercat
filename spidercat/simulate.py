@@ -213,11 +213,11 @@ if __name__ == "__main__":
     # N = 50
     # T = 7
     methods = ["spider-cat-old", "spider-cat-optimized", "flag-at-origin", "MQT"]
-    ps = [0.0001, 0.001, 0.005, 0.01, 0.05, 0.1]
+    ps = [0.001, 0.005, 0.01, 0.05]
     ts = range(2, 7)
     ns = range(8, 51)
     simulation_info = make_simulation_info_list(
-        ps, methods, ts, ns, basis="Z", simulation_results_dir=simulation_results_dir
+        ps, methods, ts, ns, basis="Z", simulation_results_dir=simulation_results_dir, num_samples=100_000_000
     )
     batched_sim_info = batch_sim_info(10_000_000, simulation_info)
 
