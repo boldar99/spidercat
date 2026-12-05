@@ -19,7 +19,14 @@ from spidercat.fault_analysis import (
 from spidercat.utils import ed
 
 EdgeWeightValue = int | tuple[int, int]
-ObjectiveType = Literal["lex", "expected_faults", "capped_cost", "eval"]
+ObjectiveType = Literal[
+    "lex",
+    "expected_faults",
+    "expected_faults_eval",
+    "capped_cost",
+    "capped_cost_eval",
+    "eval",
+]
 
 
 @dataclass(frozen=True)
@@ -218,12 +225,12 @@ def _compute_batch_scores_from_matrix(
     p_f = float(p)
     p_powers = np.power(p_f, np.arange(1, L + 1, dtype=np.float64))
 
-    if objective == "expected_faults":
+    if objective in ("expected_faults", "expected_faults_eval"):
         exp_poly = compute_expected_faults_polynomial(arr)
         scores = np.sum(exp_poly * p_powers[np.newaxis, :], axis=1)
-    elif objective == "capped_cost":
+    elif objective in ("capped_cost", "capped_cost_eval"):
         if t is None:
-            raise ValueError("t must be provided when objective='capped_cost'.")
+            raise ValueError(f"t must be provided when objective={objective!r}.")
         exponents, capped_poly = compute_capped_cost_polynomial(arr, t=t)
         exp_powers = np.power(p_f, np.asarray(exponents, dtype=np.float64))
         scores = np.sum(capped_poly * exp_powers[np.newaxis, :], axis=1)
@@ -250,12 +257,12 @@ def _format_cost_polynomial(
 ) -> str:
     """Formats the objective's resulting polynomial (or per-weight summary for `'lex'`)."""
     L = poly_matrix.shape[-1]
-    if objective == "expected_faults":
+    if objective in ("expected_faults", "expected_faults_eval"):
         c = compute_expected_faults_polynomial(poly_matrix)
         return format_polynomial_terms([(i, c[i - 1]) for i in range(1, L + 1)], var=var)
-    if objective == "capped_cost":
+    if objective in ("capped_cost", "capped_cost_eval"):
         if t is None:
-            raise ValueError("t must be provided when objective='capped_cost'.")
+            raise ValueError(f"t must be provided when objective={objective!r}.")
         exponents, c = compute_capped_cost_polynomial(poly_matrix, t=t)
         return format_polynomial_terms(list(zip(exponents, c)), var=var)
     # For "lex" / "eval", format as comma-separated P_k(p) list
@@ -736,14 +743,22 @@ def _validate_objective(
     include_boundary_faults: bool = True,
     fix_boundary_weight_one: bool = True,
 ) -> None:
-    if objective not in ("lex", "expected_faults", "capped_cost", "eval"):
+    valid_objectives = (
+        "lex",
+        "expected_faults",
+        "expected_faults_eval",
+        "capped_cost",
+        "capped_cost_eval",
+        "eval",
+    )
+    if objective not in valid_objectives:
         raise ValueError(
             f"Unknown objective: {objective!r}. "
-            "Expected one of 'lex', 'expected_faults', 'capped_cost', 'eval'."
+            f"Expected one of {valid_objectives}."
         )
-    if objective == "capped_cost" and (t is None or t < 1):
+    if objective in ("capped_cost", "capped_cost_eval") and (t is None or t < 1):
         raise ValueError(
-            f"objective='capped_cost' requires distance t >= 1, got t={t!r}."
+            f"objective={objective!r} requires distance t >= 1, got t={t!r}."
         )
     if not include_boundary_faults and not fix_boundary_weight_one:
         raise ValueError(
@@ -777,22 +792,26 @@ def _compare_SortKey(
       powers of `p` (`alpha_{k, 1}, ..., alpha_{k, k}`).
     - `"expected_faults"`: Lexicographic over `sum_{k=1}^L k * P_k(p)` by increasing
       powers of `p`.
+    - `"expected_faults_eval"`: Fixed-`p` scalar evaluation of `sum_{k=1}^L k * P_k(p)`
+      (breaking ties lexicographically by `expected_faults`).
     - `"capped_cost"`: Lexicographic over `sum_{k=1}^L P_k(p) / p^{min(t, k)}` by
       increasing exponents `i - min(t, k)`.
+    - `"capped_cost_eval"`: Fixed-`p` scalar evaluation of `sum_{k=1}^L P_k(p) / p^{min(t, k)}`
+      (breaking ties lexicographically by `capped_cost`).
     - `"eval"`: Scalar `score` at `p`, breaking ties by `"lex"`.
     """
     is_int = np.issubdtype(poly_matrix.dtype, np.integer)
     if objective == "lex":
         return (_matrix_lex_tuple(poly_matrix), score)
-    if objective == "expected_faults":
+    if objective in ("expected_faults", "expected_faults_eval"):
         c = compute_expected_faults_polynomial(poly_matrix)
         c_tup = tuple(int(x) if is_int else float(x) for x in c)
-        return (c_tup, score)
-    if objective == "capped_cost":
+        return (c_tup, score) if objective == "expected_faults" else (score, c_tup)
+    if objective in ("capped_cost", "capped_cost_eval"):
         assert t is not None
         _, c = compute_capped_cost_polynomial(poly_matrix, t=t)
         c_tup = tuple(int(x) if is_int else float(x) for x in c)
-        return (c_tup, score)
+        return (c_tup, score) if objective == "capped_cost" else (score, c_tup)
     if objective == "eval":
         return (score, _matrix_lex_tuple(poly_matrix))
     raise ValueError(f"Unknown objective: {objective!r}")
