@@ -264,7 +264,7 @@ if __name__ == "__main__":
     init_circuits_folder()
 
     PS = (1,)
-    N = 10
+    N = 50
     TS = [4, 5, 6, 7]
 
     print("Generating cat-state preparation circuits with optimal number of flags for given n and t")
@@ -285,9 +285,11 @@ if __name__ == "__main__":
     for t in TS:
         print(f"t={t} |", end=' ', flush=True)
 
-        results_generator = (process_cell(n, t, PS, replace=False) for n in ns)
+        # results_generator = (process_cell(n, t, PS, replace=False) for n in ns)
 
-        # results_generator = Parallel(n_jobs=-3, return_as="generator")(delayed(process_cell)(n, t, PS, replace=False) for n in ns)
+        results_generator = Parallel(
+            n_jobs=16, backend="multiprocessing", batch_size=16, max_nbytes=None, return_as="generator"
+        )(delayed(process_cell)(n, t, PS, replace=False) for n in ns)
         for cell_str in results_generator:
             print(cell_str, end='', flush=True)
         print()

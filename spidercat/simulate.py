@@ -128,20 +128,36 @@ def add_measurements(circ: stim.Circuit, n: int, method: str, basis="Z"):
 
 def run_simulation(simulation_info: SimulationInfo):
     sampler = simulation_info.circuit.compile_sampler()
-    samples = sampler.sample(simulation_info.num_samples)
-    # 1. Post-selection (Discard runs where flags triggered)
-    if simulation_info.method in ("spider-cat", "spider-cat-old", "spider-cat-optimized"):
-        converter = simulation_info.circuit.compile_m2d_converter()
-        detectors = converter.convert(measurements=samples, append_observables=False)
-        error_detected = np.any(detectors, axis=1)
-    else:
-        error_detected = error_is_detected(samples[:, :simulation_info.num_flags], simulation_info.method)
-    post_selected_samples = samples[~error_detected]
+    converter = (
+        simulation_info.circuit.compile_m2d_converter()
+        if simulation_info.method in ("spider-cat", "spider-cat-old", "spider-cat-optimized")
+        else None
+    )
 
-    num_accepted = post_selected_samples.shape[0]
-    error_counts = get_error_counts(post_selected_samples, simulation_info)
+    total_accepted = 0
+    total_error_counts: dict[int, int] = {}
+    chunk_size = 250_000  # Keeps working set inside L3 cache (~30 MB per worker)
+    remaining = simulation_info.num_samples
 
-    return simulation_info, num_accepted, error_counts
+    while remaining > 0:
+        cur_shots = min(chunk_size, remaining)
+        remaining -= cur_shots
+
+        samples = sampler.sample(cur_shots)
+        if converter is not None:
+            detectors = converter.convert(measurements=samples, append_observables=False)
+            error_detected = np.any(detectors, axis=1)
+        else:
+            error_detected = error_is_detected(samples[:, :simulation_info.num_flags], simulation_info.method)
+
+        post_selected_samples = samples[~error_detected]
+        total_accepted += post_selected_samples.shape[0]
+
+        chunk_counts = get_error_counts(post_selected_samples, simulation_info)
+        for k, v in chunk_counts.items():
+            total_error_counts[k] = total_error_counts.get(k, 0) + v
+
+    return simulation_info, total_accepted, total_error_counts
 
 
 def get_error_counts(post_selected_samples: ndarray[tuple[int, ...], Any],
@@ -175,7 +191,7 @@ def batch_sim_info(_batch_size: int, simulation_info: Iterable[SimulationInfo]) 
     return batched_sim_info
 
 
-def make_simulation_info_list(ps, methods, ts, ns, basis, num_samples=10_000_000, simulation_results_dir: Path | None = None):
+def make_simulation_info_list(ps, methods, ts, ns, basis, num_samples=20_000_000, simulation_results_dir: Path | None = None):
     circuits = []
     reported = set()
     for p, m, t, n in itertools.product(ps, methods, ts, ns):
@@ -217,13 +233,19 @@ if __name__ == "__main__":
     ts = range(2, 7)
     ns = range(8, 51)
     simulation_info = make_simulation_info_list(
-        ps, methods, ts, ns, basis="Z", simulation_results_dir=simulation_results_dir
+        ps, methods, ts, ns, basis="Z", simulation_results_dir=simulation_results_dir, num_samples=50_000_000
     )
     batched_sim_info = batch_sim_info(10_000_000, simulation_info)
 
     print("Simulation Information Prepared")
 
-    results = Parallel(n_jobs=-2, return_as="generator")(delayed(run_simulation)(si) for si in batched_sim_info)
+    results = Parallel(
+        n_jobs=32,
+        # backend="multiprocessing",
+        batch_size=16,
+        max_nbytes=None,
+        return_as="generator_unordered",
+    )(delayed(run_simulation)(si) for si in batched_sim_info)
     # results = (run_simulation(si) for si in batched_sim_info)
 
     for info, num_accepted, error_counts in tqdm.tqdm(results, total=len(batched_sim_info)):
