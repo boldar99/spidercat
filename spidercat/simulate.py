@@ -233,16 +233,16 @@ if __name__ == "__main__":
     ts = [4]
     ns = range(8, 51)
     simulation_info = make_simulation_info_list(
-        ps, methods, ts, ns, basis="Z", simulation_results_dir=simulation_results_dir, num_samples=250_000_000
+        ps, methods, ts, ns, basis="Z", simulation_results_dir=simulation_results_dir, num_samples=1_000_000_000
     )
     batched_sim_info = batch_sim_info(10_000_000, simulation_info)
 
     print("Simulation Information Prepared")
 
     results = Parallel(
-        n_jobs=10,
+        n_jobs=7,
         # backend="multiprocessing",
-        batch_size=16,
+        # batch_size=16,
         max_nbytes=None,
         return_as="generator_unordered",
     )(delayed(run_simulation)(si) for si in batched_sim_info)
