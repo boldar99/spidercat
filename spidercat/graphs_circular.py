@@ -1,11 +1,11 @@
 import random
 import sys
-from collections import deque
 
 import matplotlib.pyplot as plt
 import networkx as nx
 import numpy as np
 
+from spidercat.graphs_known import known_cubic_graph
 from spidercat.nonlocal_cut import has_small_nonlocal_cut
 from spidercat.utils import graph_exists_with_girth
 
@@ -75,107 +75,103 @@ def random_circular_cubic_graph(N: int) -> nx.Graph:
             return G
 
 
-def random_circular_graph_with_girth(N: int, min_girth: int, max_steps: int = 100_000) -> nx.Graph | None:
+def _search_lcf(N: int, min_girth: int, period: int, max_steps: int) -> tuple[nx.Graph | None, int]:
+    """Pair residues modulo period, returning the graph and search steps used.
+
+    Each chord repeats every period vertices. With period N, the same search
+    explores unrestricted perfect matchings on the ring.
     """
-    Constructs a random circular cubic graph with girth >= min_girth using
-    randomized backtracking.
+    adj = [[(i - 1) % N, (i + 1) % N] for i in range(N)]
+    steps = 0
 
-    Args:
-        N: Number of nodes (must be even).
-        min_girth: Minimum girth required.
-        max_steps: Maximum number of recursive steps (search tree nodes) to visit.
+    def forbidden(u):
+        # A path of length <= min_girth - 2 would form a short cycle.
+        # Always exclude ring neighbors, even for min_girth below three.
+        seen = {u}
+        frontier = {u}
+        for _ in range(max(1, min_girth - 2)):
+            frontier = {v for i in frontier for v in adj[i]} - seen
+            seen.update(frontier)
+        return seen
 
-    Returns:
-        nx.Graph if successful, None if no solution found within max_steps.
-    """
-    if not graph_exists_with_girth(N, min_girth):
-        return None
-
-    # 1. Setup
-    adj = {i: [((i - 1) % N), ((i + 1) % N)] for i in range(N)}
-
-    # Track nodes that still need a chord (nodes with degree 2)
-    nodes_needing_chord = list(range(N))
-    random.shuffle(nodes_needing_chord)
-
-    min_chord_span = min_girth - 1
-
-    # Counter for the recursion limit
-    steps_taken = 0
-
-    def is_valid_edge(u, v, current_adj):
-        """
-        Checks if adding edge (u, v) violates the girth constraint.
-        """
-        # Constraint A: Ring Distance
-        dist = abs(u - v)
-        ring_dist = min(dist, N - dist)
-        if ring_dist < min_chord_span:
-            return False
-
-        # Constraint B: Path Distance (BFS)
-        q = deque([(u, 0)])
-        visited = np.zeros(N, dtype=bool)
-        visited[u] = True
-        while q:
-            curr, depth = q.popleft()
-            if curr == v:
-                return False
-            for neighbor in current_adj[curr]:
-                if not visited[neighbor]:
-                    visited[neighbor] = True
-                    if depth + 1 < min_chord_span:
-                        q.append((neighbor, depth + 1))
-        return True
-
-    def solve(nodes_to_pair):
-        nonlocal steps_taken
-        steps_taken += 1
-
-        # STOP CONDITION: Exceeded computation budget
-        if steps_taken > max_steps:
-            return False
-
-        # Base Case: All nodes paired
-        if not nodes_to_pair:
+    def solve(free):
+        nonlocal steps
+        steps += 1
+        if not free:
             return True
 
-        u = nodes_to_pair[0]
-        candidates = nodes_to_pair[1:]
+        u = free[0]
+        blocked = forbidden(u)
+        candidates = [v for r in free[1:] for v in range(r, N, period) if v not in blocked]
+        # Within one residue class only antipodal chords give a matching.
+        if (N // 2) % period == 0 and u + N // 2 not in blocked:
+            candidates.append(u + N // 2)
         random.shuffle(candidates)
 
         for v in candidates:
-            if is_valid_edge(u, v, adj):
-                # DO: Add edge
-                adj[u].append(v)
-                adj[v].append(u)
-
-                # Recursive Step: Remove u and v from the list and continue
-                remaining = [n for n in nodes_to_pair if n != u and n != v]
-                if solve(remaining):
+            if steps >= max_steps:
+                break
+            r = v % period
+            # Antipodal pairs within one class would otherwise be added twice.
+            stop = N // 2 if r == u else N
+            added = []
+            for offset in range(0, stop, period):
+                a, b = u + offset, (v + offset) % N
+                # Earlier copies can create new short paths for later copies.
+                if offset and b in forbidden(a):
+                    break
+                adj[a].append(b)
+                adj[b].append(a)
+                added.append((a, b))
+            else:
+                if solve([i for i in free[1:] if i != r]):
                     return True
 
-                # Check again after returning from recursion:
-                # If we hit the limit deep down, we want to stop trying neighbors here too.
-                if steps_taken > max_steps:
-                    return False
-
-                # UNDO
-                adj[u].pop()
-                adj[v].pop()
-
+            for a, b in added:
+                adj[a].pop()
+                adj[b].pop()
         return False
 
-    # 2. Run the Solver
-    # Ensure recursion depth handles N (each step removes 2 nodes, depth is N/2)
-    sys.setrecursionlimit(max(sys.getrecursionlimit(), N + 100))
+    residues = list(range(period))
+    random.shuffle(residues)
+    if not solve(residues):
+        return None, steps
+    shifts = [adj[i][-1] - i for i in range(period)]
+    return nx.LCF_graph(N, shifts, N // period), steps
 
-    success = solve(nodes_needing_chord)
 
-    if success:
-        return nx.Graph(adj)
-    else:
+def random_circular_graph_with_girth(N: int, min_girth: int, max_steps: int = 100_000) -> nx.Graph | None:
+    """Try known circular graphs, periodic LCF patterns, then unrestricted chords.
+
+    max_steps bounds the total number of recursive search nodes across periods.
+    """
+    if not graph_exists_with_girth(N, min_girth):
         return None
+    # The Petersen graph is the only cubic graph of girth five on ten
+    # vertices and is not Hamiltonian. Smaller girths remain possible.
+    if N <= 10 and min_girth >= 5:
+        return None
+    known = known_cubic_graph(N, min_girth, circular=True)
+    if known is not None:
+        return known
+    if max_steps <= 0:
+        return None
+
+    sys.setrecursionlimit(max(sys.getrecursionlimit(), N + 100))
+    # Try short patterns first, reserving at least half the budget for
+    # unrestricted matchings. Avoid forcing a single repeated chord pair.
+    periods = [p for p in range(4, N // 2 + 1) if N % p == 0]
+    per_period = max_steps // (2 * len(periods)) if periods else 0
+    for period in periods:
+        if per_period < period // 2 + 1:
+            break
+        graph, used = _search_lcf(N, min_girth, period, per_period)
+        if graph is not None:
+            return graph
+        max_steps -= used
+
+    graph, _ = _search_lcf(N, min_girth, N, max_steps)
+    return graph
 
 
 def circular_double_edge_swap(G: nx.Graph, nswap: int = 1, max_tries: int = 100) -> None:
@@ -438,15 +434,21 @@ def _has_small_nonlocal_cut(G, T):
 
 
 def random_circular_cubic_graph_with_no_T_nonlocal_cut(N: int, T: int, max_iter: int = 100) -> nx.Graph | None:
-    G = random_circular_graph_with_girth(N, min_girth=T + 1)
-    if G is None:
-        return None
-    for _ in range(max_iter):
-        cut = has_small_nonlocal_cut(G, T)
-        if not cut:
+    """Check at most max_iter candidates, repairing failed cuts or restarting."""
+    known = known_cubic_graph(N, T + 1, circular=True)
+    if known is not None:
+        return known
+
+    G = None
+    for attempt in range(max_iter):
+        if G is None:
+            G = random_circular_graph_with_girth(N, min_girth=T + 1)
+            if G is None:
+                return None
+        if not has_small_nonlocal_cut(G, T):
             return G
-        else:
-            girth_non_decreasing_circular_double_edge_swap(G, T - nx.girth(G) - 2)
+        if attempt + 1 < max_iter and not girth_non_decreasing_circular_double_edge_swap(G, nswap=1):
+            G = None
     return None
 
 

@@ -19,11 +19,17 @@ SPECIAL_GATES = {"DETECTOR", "OBSERVABLE_INCLUDE", "SHIFT_COORDS", "QUBIT_COORDS
 def graph_exists_with_girth(N, girth):
     if N % 2 != 0: raise ValueError("N must be even.")
     if N <= 2: return False
-    if N % 2 != 0: return False
+    if girth >= 4 and N < 6: return False
+    if girth >= 5 and N < 10: return False
     if girth >= 6 and N < 14: return False
     if girth >= 7 and N < 24: return False
     if girth >= 8 and N < 30: return False
     if girth >= 9 and N < 58: return False
+    if girth >= 10 and N < 70: return False
+    if girth >= 11 and N < 112: return False
+    if girth >= 12 and N < 126: return False
+    # At girth >= 13, all non-backtracking paths of length <= 6 from a vertex have distinct endpoints.
+    if girth >= 13 and N < 1 + 3 * (2**6 - 1): return False
     return True
 
 
