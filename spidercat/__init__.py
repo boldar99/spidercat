@@ -1,8 +1,8 @@
-from spidercat.detector_kernel import (
+from spidercat.detector_kernel import DetectorKernel, compute_detector_kernel
+from spidercat.distributions import (
     BoundaryDistribution,
-    DetectorKernel,
+    SparseBoundaryDistribution,
     WeightDistribution,
-    compute_detector_kernel,
 )
 from spidercat.fault_analysis import (
     BoundaryEdge,
@@ -43,6 +43,7 @@ __all__ = [
     "NodeDecision",
     "PrecomputedFaultTable",
     "SimulatedAnnealingResult",
+    "SparseBoundaryDistribution",
     "WeightCandidate",
     "WeightDistribution",
     "WeightSpace",

@@ -133,6 +133,26 @@ class InternalPlan:
                 factors.append(Factor(axes[1:], values[bit : bit + 1]))
         return factors
 
+    def fault_tail(self, rates: list[float], k: int, max_bytes: int) -> float:
+        """Joint mass of accepted supports larger than k, without subtracting from one."""
+        if k >= len(rates):
+            return 0.0
+        factors = []
+        for axes, p in zip(self.edge_axes, rates, strict=True):
+            # Count fired edges instead of marked legs. Boundary faults are
+            # independent of vertex assignments when outputs are summed out.
+            if axes and axes[0] < self.n:
+                factors.append(Factor((), np.array([1 - p, p]), legs=1))
+            elif len(axes) == 2:
+                equal = np.eye(2)
+                factors.append(Factor(axes, np.stack(((1 - p) * equal, p * (1 - equal))), legs=1))
+            elif axes:
+                factors.append(Factor(axes, np.diag([1 - p, p]), legs=1))
+            else:
+                factors.append(Factor((), np.array([1 - p, 0]), legs=1))
+        mass = self.contract(factors, max_bytes, k)
+        return float(mass[k + 1 :].sum())
+
     def contract(
         self,
         factors: list[Factor],

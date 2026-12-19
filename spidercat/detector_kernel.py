@@ -2,96 +2,23 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import math
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from itertools import combinations
 
 import networkx as nx
 import numpy as np
-import stim
 
 from spidercat._elimination import DEFAULT_FACTOR_BYTES, InternalPlan, bins
+from spidercat._supports import accepted_supports, boundary_mask
+from spidercat.distributions import (
+    BoundaryDistribution,
+    SparseBoundaryDistribution,
+    WeightDistribution,
+    _check_limit,
+)
 from spidercat.fault_analysis import EdgeProbabilities, GraphDEM, fold_mask
-
-
-def _check_limit(value: int | None, name: str) -> None:
-    if value is not None and (not isinstance(value, int) or value < 0):
-        raise ValueError(f"{name} must be a nonnegative integer.")
-
-
-@dataclass(frozen=True)
-class WeightDistribution:
-    """Joint masses by folded weight, optionally ending in a pooled tail."""
-
-    joint_probabilities: np.ndarray
-    threshold: int | None
-
-    @property
-    def acceptance_probability(self) -> float:
-        return float(self.joint_probabilities.sum())
-
-    @property
-    def conditional_probabilities(self) -> np.ndarray:
-        if self.acceptance_probability == 0:
-            raise ValueError("Cannot condition on zero acceptance probability.")
-        return self.joint_probabilities / self.acceptance_probability
-
-    def probability_above(self, t: int) -> float:
-        """Return P(b > t | accepted), summing the small tail directly."""
-        _check_limit(t, "t")
-        if self.threshold is not None and t > self.threshold:
-            raise ValueError("Cannot split the pooled tail above the stored threshold.")
-        return float(self.conditional_probabilities[t + 1 :].sum())
-
-
-@dataclass(frozen=True)
-class BoundaryDistribution:
-    """Joint mass P(all detectors clear, boundary mask = m) indexed by m.
-
-    Bit i names mark_nodes[i]. Entry zero includes every accepted identity
-    pattern. Complementary masks share a single representative.
-    """
-
-    mark_nodes: tuple[int, ...]
-    joint_probabilities: np.ndarray
-
-    @property
-    def omitted_probability(self) -> float:
-        return 0.0
-
-    @property
-    def acceptance_probability(self) -> float:
-        return float(self.joint_probabilities.sum())
-
-    @property
-    def conditional_probabilities(self) -> np.ndarray:
-        """Boundary distribution conditioned on all local detectors clearing."""
-        acceptance = self.acceptance_probability
-        if acceptance == 0:
-            raise ValueError("Cannot condition on zero acceptance probability.")
-        return self.joint_probabilities / acceptance
-
-    def to_independent_stim_dem(self) -> stim.DetectorErrorModel:
-        """Approximate the accepted distribution by independent error instructions.
-
-        Each nonzero mask gets its conditional probability. Stim can then fire
-        several masks together, whereas the exact table is categorical. Keep
-        acceptance_probability separately when composing several spiders.
-        """
-        dem = stim.DetectorErrorModel()
-        for mask, p in enumerate(self.conditional_probabilities):
-            if mask and p:
-                targets = [
-                    stim.target_logical_observable_id(i)
-                    for i in range(mask.bit_length())
-                    if (mask >> i) & 1
-                ]
-                dem.append("error", float(p), targets)
-        if dem.num_observables < len(self.mark_nodes):
-            last = stim.target_logical_observable_id(len(self.mark_nodes) - 1)
-            dem.append("logical_observable", [], [last])
-        return dem
-
 
 # Factor axes are sorted kernel-coordinate indices. A missing axis broadcasts.
 _Factor = tuple[tuple[int, ...], np.ndarray]
@@ -188,16 +115,39 @@ class DetectorKernel:
         probabilities: EdgeProbabilities = 0.001,
         *,
         max_factor_bits: int = 22,
-    ) -> BoundaryDistribution:
+        masks: Iterable[int] | None = None,
+        max_boundary_weight: int | None = None,
+        max_fault_weight: int | None = None,
+        max_factor_bytes: int = DEFAULT_FACTOR_BYTES,
+        max_classes: int = 1_000_000,
+        max_search_entries: int = 2_000_000,
+    ) -> BoundaryDistribution | SparseBoundaryDistribution:
         """Sum exact independent Bernoulli edge probabilities over the kernel.
 
         Probability inputs follow GraphDEM.to_stim_dem. Complementary masks
         are identified after combining the faults.
 
-        The largest product and the final dense table each require at most
-        2**max_factor_bits entries. Multiple factors may coexist in memory.
+        With no selection, return the dense table, limited by max_factor_bits.
+        Specify masks or max_boundary_weight for exact selected output classes.
+        max_fault_weight limits atomic supports, including reducible ones. Any
+        selection returns a sparse table normalised by the full acceptance.
+        max_factor_bytes guards internal products in the sparse methods.
         """
         probs = self.dem.edge_probabilities(probabilities)
+        _check_limit(max_boundary_weight, "max_boundary_weight")
+        _check_limit(max_fault_weight, "max_fault_weight")
+        if masks is not None and max_boundary_weight is not None:
+            raise ValueError("Choose either masks or max_boundary_weight.")
+        if masks is not None or max_boundary_weight is not None or max_fault_weight is not None:
+            return self._sparse(
+                probs,
+                masks,
+                max_boundary_weight,
+                max_fault_weight,
+                max_factor_bytes,
+                max_classes,
+                max_search_entries,
+            )
         if self.dem.num_qubits > max_factor_bits:
             raise ValueError(
                 f"Boundary table needs {self.dem.num_qubits} bits, "
@@ -233,6 +183,87 @@ class DetectorKernel:
             joint[keep] += joint[drop]
             joint[drop] = 0
         return BoundaryDistribution(self.dem.mark_nodes, joint)
+
+    def _sparse(
+        self, rates, masks, boundary_limit, fault_limit, max_bytes, max_classes, max_search_entries
+    ):
+        n = self.dem.num_qubits
+        internal = self._internal.internal_factors(rates)
+        acceptance = float(self._internal.contract(internal, max_bytes)[0])
+        selected = None
+        if masks is not None:
+            selected = set()
+            for mask in masks:
+                selected.add(fold_mask(mask, n))
+                if len(selected) > max_classes:
+                    raise MemoryError("Mask selection exceeds max_classes.")
+
+        if fault_limit is not None:
+            joint, excluded = self._by_fault_order(
+                rates, fault_limit, boundary_limit, selected, max_classes, max_search_entries
+            )
+            omitted = excluded + self._internal.fault_tail(rates, fault_limit, max_bytes)
+        else:
+            if selected is None:
+                boundary_limit = min(boundary_limit, n // 2)
+                selected = _classes_through(n, boundary_limit, max_classes)
+            joint = {}
+            for mask in selected:
+                # Pin the two orientations separately to avoid carrying output axes.
+                value = 0.0
+                for orientation in {mask, mask ^ ((1 << n) - 1)}:
+                    boundary = self._internal.boundary_factors(rates, orientation)
+                    value += float(self._internal.contract(internal + boundary, max_bytes)[0])
+                joint[mask] = value
+            if boundary_limit is None:
+                omitted = max(0.0, acceptance - math.fsum(joint.values()))
+            else:
+                weights = self.weight_distribution(
+                    rates, threshold=boundary_limit, max_factor_bytes=max_bytes
+                )
+                omitted = float(weights.joint_probabilities[-1])
+        return SparseBoundaryDistribution(self.dem.mark_nodes, joint, acceptance, omitted)
+
+    def _by_fault_order(
+        self, rates, limit, boundary_limit, selected, max_classes, max_search_entries
+    ):
+        """Accumulate complete Bernoulli-pattern probabilities through the cutoff."""
+        # Factor out the no-fault product in log space. Handle deterministic
+        # edges separately so neither log(0) nor division by zero is needed.
+        required = {i for i, p in enumerate(rates) if p == 1}
+        base = math.fsum(math.log1p(-p) for p in rates if p < 1)
+        log_odds = [math.log(p) - math.log1p(-p) if 0 < p < 1 else 0.0 for p in rates]
+        joint = dict.fromkeys(selected or (), 0.0)
+        excluded = 0.0
+        for support in accepted_supports(self.dem, limit, max_search_entries):
+            if not required.issubset(support) or any(rates[i] == 0 for i in support):
+                continue
+            p = math.exp(base + math.fsum(log_odds[i] for i in support))
+            mask = boundary_mask(self.dem, support)
+            if (selected is not None and mask not in selected) or (
+                boundary_limit is not None and mask.bit_count() > boundary_limit
+            ):
+                excluded += p
+                continue
+            joint[mask] = joint.get(mask, 0.0) + p
+            if len(joint) > max_classes:
+                raise MemoryError("Atomic expansion exceeds max_classes.")
+        return joint, excluded
+
+
+def _classes_through(n: int, limit: int, max_classes: int) -> Iterator[int]:
+    count = sum(math.comb(n, b) for b in range(limit + 1))
+    if 2 * limit == n and n:
+        count -= math.comb(n, limit) // 2
+    if count > max_classes:
+        raise MemoryError(
+            f"Requested {count} boundary classes, exceeding max_classes={max_classes}."
+        )
+    for b in range(limit + 1):
+        for positions in combinations(range(n), b):
+            mask = sum(1 << bit for bit in positions)
+            if fold_mask(mask, n) == mask:
+                yield mask
 
 
 def _elimination_order(graph: nx.Graph, hidden: set[int]) -> tuple[int, ...]:
