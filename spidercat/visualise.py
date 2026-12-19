@@ -14,8 +14,7 @@ from matplotlib.colors import ListedColormap, BoundaryNorm
 from matplotlib.lines import Line2D
 from matplotlib.ticker import PercentFormatter, MaxNLocator
 
-from spidercat.simulate import calculate_wilson_interval
-from spidercat.utils import get_circuit_depth, get_num_cnots, get_project_root, get_repo_root
+from spidercat.utils import get_circuit_depth, get_num_cnots, get_project_root, get_repo_root, load_stim_circuit
 
 
 def get_plots_dir() -> Path:
@@ -105,6 +104,8 @@ def process_simulation_df(df: pd.DataFrame) -> pd.DataFrame:
     Processes a raw simulation DataFrame, adding statistical and circuit metric columns
     matching the legacy `process_samples` output schema.
     """
+    from spidercat.simulate import calculate_wilson_interval
+
     if df.empty:
         return df.copy()
 
@@ -157,8 +158,86 @@ def load_simulation_df(
     return process_simulation_df(raw_df)
 
 
-def visualise_flagnum_heatmap(df):
-    # Pivot the data: Rows=t, Columns=n, Values=acceptance_rate
+def load_circuit_metrics(max_n: int = 100, max_t: int = 11) -> pd.DataFrame:
+    """Count resources in saved single-tree preparations, retaining gaps in the grid."""
+    if max_n < 3 or max_t < 1:
+        raise ValueError("Expected max_n >= 3 and max_t >= 1")
+    rows = []
+    for t in range(1, max_t + 1):
+        for n in range(3, max_n + 1):
+            circuit = load_stim_circuit(n, t)
+            if circuit is None:
+                rows.append((n, t, np.nan, np.nan))
+            else:
+                rows.append((n, t, circuit.num_qubits - n, get_num_cnots(circuit)))
+    return pd.DataFrame(rows, columns=["n", "t", "num_flags", "num_cx"])
+
+
+def _plot_circuit_heatmap(df: pd.DataFrame, metric: str) -> Path:
+    title, palette, filename = {
+        "num_flags": ("Flag qubits", "crest", "flag_heatmap.pdf"),
+        "num_cx": ("CNOT gates", "flare", "cnot_heatmap.pdf"),
+    }[metric]
+    grid = df.pivot(index="t", columns="n", values=metric).sort_index(ascending=False)
+    count = df[metric].count()
+    if not count:
+        raise ValueError("No saved single-tree circuits in the requested range")
+
+    # Break at multiples of 50 and use one scale for every panel.
+    panels = [grid.loc[:, n:n + 49] for n in range(1, grid.columns.max() + 1, 50)]
+    ticks = MaxNLocator(5, integer=True).tick_values(0, max(1, df[metric].max()))
+    panel_height = max(0.9, 0.32 * len(grid))
+    max_cols = max(len(panel.columns) for panel in panels)
+    width = max(11, 1.1 + 0.33 * max_cols)
+    height = 1.6 + len(panels) * (0.55 + panel_height)
+    fig = plt.figure(figsize=(width, height))
+    ink = "#192f43"
+    fig.text(0.85 / width, 1 - 0.45 / height, f"SpiderCat   /   {title}",
+             size=21, weight="bold", color=ink)
+    fig.text(0.85 / width, 1 - 0.79 / height,
+             f"{count:,} single-tree circuits  (p = 1)     ·     Data qubits n across columns",
+             size=11, color=ink)
+    cbar_ax = fig.add_axes([0.7, 1 - 0.57 / height, 0.27, 0.15 / height])
+    for i, panel in enumerate(panels):
+        bottom = 0.65 + (len(panels) - i - 1) * (panel_height + 0.55)
+        panel_width = (width - 1.1) * len(panel.columns) / max_cols
+        ax = fig.add_axes([0.85 / width, bottom / height, panel_width / width, panel_height / height])
+        ax.set_facecolor("#e5e9ee")
+        sns.heatmap(
+            panel, ax=ax, cmap=palette, vmin=0, vmax=ticks[-1],
+            annot=True, fmt=".0f", annot_kws={"size": 8.5}, linewidths=0.45,
+            xticklabels=True, yticklabels=True, cbar=i == 0, cbar_ax=cbar_ax,
+            cbar_kws={"orientation": "horizontal", "ticks": ticks},
+        )
+        # Pick the higher-contrast text color, including on mid-tone cells.
+        mesh = ax.collections[0]
+        for label in ax.texts:
+            color = mesh.to_rgba(float(label.get_text()))
+            label.set_color("black" if sns.utils.relative_luminance(color) > 0.179 else "white")
+        ax.xaxis.tick_top()
+        ax.tick_params(axis="both", labelrotation=0, length=0, labelsize=9, colors=ink)
+        ax.set_xlabel("")
+        ax.set_ylabel("Requested t" if len(grid) > 2 else "t", fontsize=11, color=ink, labelpad=10)
+    fig.text(0.85 / width, 0.25 / height,
+             "Gray cells have no saved circuit.    The generator caps t at ⌊n/2⌋ − 1 for small n.",
+             size=10, color=ink)
+    path = get_plots_dir() / filename
+    fig.savefig(path)
+    plt.close(fig)
+    return path
+
+
+def visualise_circuit_heatmaps(max_n: int = 100, max_t: int = 11) -> tuple[Path, Path]:
+    """Write flag and CNOT heatmaps in one pass over the saved Stim files."""
+    df = load_circuit_metrics(max_n, max_t)
+    return _plot_circuit_heatmap(df, "num_flags"), _plot_circuit_heatmap(df, "num_cx")
+
+
+def visualise_flagnum_heatmap(df=None):
+    """Plot saved circuits by default, or keep the legacy PNG for benchmark data."""
+    if df is None:
+        return _plot_circuit_heatmap(load_circuit_metrics(), "num_flags")
+
     pivot_table = df.pivot_table(index='t', columns='n', values='num_flags', aggfunc='mean')
 
     pivot_table.sort_index(ascending=False, inplace=True)
@@ -1078,7 +1157,7 @@ def visualise_two_panel_hybrid(methods_data_dict, t, p: float | None = None):
     plt.close()
 
 
-if __name__ == '__main__':
+def _visualise_benchmarks():
     df_all = process_simulation_df(load_raw_simulation_df(basis="Z"))
     df_sc_tree_old = df_all[df_all["method"] == "spider-cat-old"].copy() if not df_all.empty else pd.DataFrame()
     df_sc_tree_opt = df_all[df_all["method"] == "spider-cat-optimized"].copy() if not df_all.empty else pd.DataFrame()
@@ -1109,3 +1188,19 @@ if __name__ == '__main__':
     #     df_t_p = pd.DataFrame(collected_data)
     #     visualise_pk_per_t_1(df_t_p, n)
     #     visualise_pk_per_t_2(df_t_p, n)
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Plot SpiderCat resource counts or benchmark results")
+    parser.add_argument("--circuit-heatmaps", action="store_true",
+                        help="Count flags and CNOTs directly from saved single-tree circuits")
+    parser.add_argument("--max-n", type=int, default=100, help="Largest n for circuit heatmaps (default 100)")
+    parser.add_argument("--max-t", type=int, default=11, help="Largest t for circuit heatmaps (default 11)")
+    args = parser.parse_args()
+    if args.circuit_heatmaps:
+        for path in visualise_circuit_heatmaps(args.max_n, args.max_t):
+            print(path)
+    else:
+        _visualise_benchmarks()

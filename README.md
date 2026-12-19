@@ -35,7 +35,7 @@ The core code for generating $\textsf{CAT}$ states is located in the `spidercat`
 ### Scripts:
  - `generate.py`: (Re)generates $\textsf{CAT}$ states of various sizes $n$, distances $t$, and spanning forest components $p$. Generated circuits are saved to the `circuits` folder; the intermediate data structures are stored in `circuits_data`.
  - `simulate.py`: Automatically generates simulation data using Stim, utilizing the circuits in the `circuits` folder. Results are saved in `simulation_data`.
- - `visualise.py`: Generates visualizations based on the simulation data.
+ - `visualise.py`: Plots resource counts from saved circuits and statistics from simulations.
 
 ### Notebooks:
 Some demos and experimental ideas can be found in the `notebooks` folder:
@@ -48,6 +48,21 @@ Some demos and experimental ideas can be found in the `notebooks` folder:
  - `random.ipynb`: Experiments with random graph constructions.
  - `shor_syndrome_measurement.ipynb`: Explores Shor-style syndrome measurement.
  - `syndrome_measurement.ipynb`: Demonstrates syndrome measurement techniques.
+
+## Flag and CNOT heatmaps
+
+From the repository root, run
+
+```sh
+python -m spidercat.visualise --circuit-heatmaps --max-n 100 --max-t 11
+```
+
+This reads `spidercat/assets/circuits/cat_state_t{t}_n{n}_p1.stim` for
+`n = 3…100` and `t = 1…11` by default. It writes `plots/flag_heatmap.pdf`
+and `plots/cnot_heatmap.pdf` without running simulations or reading benchmarks.
+Flags count qubits beyond the `n` data qubits. Each CX target pair counts
+as one CNOT. Gray cells indicate missing files. In a notebook, use
+`spidercat.visualise.load_circuit_metrics()` to get the same counts as a DataFrame.
 
 ## Checking single-tree preparations
 

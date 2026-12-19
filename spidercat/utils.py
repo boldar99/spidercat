@@ -360,9 +360,8 @@ def get_circuit_depth(circ: stim.Circuit) -> int:
 
 
 def get_num_cnots(circ: stim.Circuit) -> int:
-    raw_cnots = [l for (name, l, _) in circ.flattened_operations() if name in ("CX", "CNOT")]
-    cnots = [(ops[i], ops[i + 1]) for ops in raw_cnots for i in range(0, len(ops), 2)]
-    return len(cnots)
+    """Count each control-target pair, including those inside repeat blocks."""
+    return sum(len(op.targets_copy()) // 2 for op in circ.flattened() if op.name == "CX")
 
 
 def offset_circuit_by(circ: stim.Circuit, offset: int) -> stim.Circuit:
