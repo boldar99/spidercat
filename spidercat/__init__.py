@@ -1,3 +1,4 @@
+from spidercat.circuit_dem import MatchedCircuit, match_circuit
 from spidercat.detector_kernel import DetectorKernel, compute_detector_kernel
 from spidercat.distributions import (
     BoundaryDistribution,
@@ -44,6 +45,7 @@ __all__ = [
     "InternalCut",
     "InternalEdge",
     "IrreducibleFaults",
+    "MatchedCircuit",
     "NodeDecision",
     "PrecomputedFaultTable",
     "SimulatedAnnealingResult",
@@ -60,6 +62,7 @@ __all__ = [
     "exhaustive_weight_search",
     "greedy_weight_search",
     "make_boundary_edge",
+    "match_circuit",
     "normalize_edge",
     "simulate_circuit",
     "simulate_dem",
