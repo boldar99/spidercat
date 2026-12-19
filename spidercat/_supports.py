@@ -19,7 +19,7 @@ def boundary_mask(dem: GraphDEM, support: tuple[int, ...]) -> int:
 
 
 def detector_supports(
-    dem: GraphDEM, limit: int, max_search_entries: int
+    columns: tuple[int, ...], limit: int, max_search_entries: int
 ) -> Iterator[tuple[int, ...]]:
     """Nonempty zero-syndrome subsets of edges with nonzero detector columns.
 
@@ -27,16 +27,15 @@ def detector_supports(
     equal syndromes. Requiring the left half to precede the right avoids
     generating a different partition of the same support a second time.
     """
-    columns = dem.det_masks
     edges = [i for i, mask in enumerate(columns) if mask]
     limit = min(limit, len(edges))
+    size = comb(len(edges), limit // 2)
+    if limit >= 2 and size > max_search_entries:
+        raise MemoryError(
+            f"Syndrome index needs {size} entries. Lower max_fault_weight "
+            "or raise max_search_entries."
+        )
     for left_size in range(1, limit // 2 + 1):
-        size = comb(len(edges), left_size)
-        if size > max_search_entries:
-            raise MemoryError(
-                f"Syndrome index needs {size} entries. Lower max_fault_weight "
-                "or raise max_search_entries."
-            )
         index = defaultdict(list)
         for left in combinations(edges, left_size):
             syndrome = reduce(xor, (columns[i] for i in left))
@@ -59,7 +58,7 @@ def accepted_supports(
     silent = [i for i, mask in enumerate(dem.det_masks) if not mask]
     for count in range(min(limit, len(silent)) + 1):
         yield from combinations(silent, count)
-    for support in detector_supports(dem, limit, max_search_entries):
+    for support in detector_supports(dem.det_masks, limit, max_search_entries):
         for count in range(min(limit - len(support), len(silent)) + 1):
             for extra in combinations(silent, count):
                 yield support + extra

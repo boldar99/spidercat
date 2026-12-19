@@ -19,6 +19,7 @@ from spidercat.distributions import (
     _check_limit,
 )
 from spidercat.fault_analysis import EdgeProbabilities, GraphDEM, fold_mask
+from spidercat.irreducible import IrreducibleFaults, irreducible_supports
 
 # Factor axes are sorted kernel-coordinate indices. A missing axis broadcasts.
 _Factor = tuple[tuple[int, ...], np.ndarray]
@@ -55,6 +56,43 @@ class DetectorKernel:
     @property
     def dimension(self) -> int:
         return len(self.basis_masks)
+
+    def irreducible_faults(
+        self,
+        *,
+        max_fault_weight: int | None = None,
+        max_boundary_weight: int | None = None,
+        max_excess_fault_weight: int | None = None,
+        max_search_entries: int = 2_000_000,
+        max_supports: int = 1_000_000,
+    ) -> IrreducibleFaults:
+        """Group minimal nonempty accepted supports by folded boundary mask.
+
+        Apply the three optional filters to each support before merging.
+        A zero excess limit retains only k <= b. Safety limits raise rather
+        than returning a silently truncated model.
+        """
+        _check_limit(max_fault_weight, "max_fault_weight")
+        _check_limit(max_boundary_weight, "max_boundary_weight")
+        if max_excess_fault_weight is not None and not isinstance(max_excess_fault_weight, int):
+            raise ValueError("max_excess_fault_weight must be an integer.")
+        limit = self.dem.num_detectors + 1
+        if max_fault_weight is not None:
+            limit = min(limit, max_fault_weight)
+        groups = {}
+        count = 0
+        for support in irreducible_supports(self.dem, limit, max_search_entries):
+            mask = boundary_mask(self.dem, support)
+            b = mask.bit_count()
+            if max_boundary_weight is not None and b > max_boundary_weight:
+                continue
+            if max_excess_fault_weight is not None and len(support) - b > max_excess_fault_weight:
+                continue
+            count += 1
+            if count > max_supports:
+                raise MemoryError("Irreducible support cache exceeds max_supports.")
+            groups.setdefault(mask, []).append(support)
+        return IrreducibleFaults(self.dem, groups)
 
     def acceptance_probability(
         self,

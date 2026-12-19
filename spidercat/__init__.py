@@ -16,6 +16,7 @@ from spidercat.fault_analysis import (
     make_boundary_edge,
     normalize_edge,
 )
+from spidercat.irreducible import IndependentBoundaryModel, IrreducibleFaults
 from spidercat.weight_optimization import (
     EdgeWeightValue,
     FlagEdgeConstraint,
@@ -38,8 +39,10 @@ __all__ = [
     "FlagEdgeConstraint",
     "GraphDEM",
     "GraphEdge",
+    "IndependentBoundaryModel",
     "InternalCut",
     "InternalEdge",
+    "IrreducibleFaults",
     "NodeDecision",
     "PrecomputedFaultTable",
     "SimulatedAnnealingResult",
