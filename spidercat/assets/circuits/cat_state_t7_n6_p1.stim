@@ -1,6 +1,5 @@
 H 0
-CX 0 7 7 1 7 2 0 6 0 3 0 4 0 7 0 5 0 6
-M 6
-DETECTOR rec[-1]
-M 7
+CX 0 1 0 7 0 2 0 6 0 3 0 4 0 7 0 5 0 6
+M 6 7
+DETECTOR rec[-2]
 DETECTOR rec[-1]
