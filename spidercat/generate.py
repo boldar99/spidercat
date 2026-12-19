@@ -4,12 +4,12 @@ import json
 import math
 import typing
 import warnings
+from collections import defaultdict
 from joblib import delayed, Parallel
 from pathlib import Path
 
 import networkx as nx
 import numpy as np
-from mypy.checkexpr import defaultdict
 
 from spidercat.circuit_extraction import unflagged_cat, one_flagged_cat, \
     cat_state_6, extract_circuit_rooted
@@ -102,9 +102,9 @@ def cat_state_FT_circular(
         if G is None:
             continue
 
-        marker = GraphMarker(G, max_marks=num_marks)
+        marker = GraphMarker(G, num_marks=num_marks)
         marks = marker.find_solution(T)
-        if sum(marks.values()) == num_marks:
+        if marks is not None:
             break
     else:
         return None
@@ -123,12 +123,10 @@ def cat_state_FT_random(
         if G is None or has_small_nonlocal_cut(G, T):
             return None
 
-        marker = GraphMarker(G, path_cover=[], max_marks=n)
+        marker = GraphMarker(G, num_marks=n)
         marks = marker.find_solution(T)
-        if sum(marks.values()) == n:
+        if marks is not None:
             break
-        else:
-            continue
     else:
         return None
 

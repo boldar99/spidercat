@@ -5,7 +5,6 @@ from collections import defaultdict
 from networkx.utils import UnionFind
 
 from spidercat.draw import draw_spanning_forest_solution
-from spidercat.utils import ed
 
 
 def build_trivial_spanning_forest(G: nx.Graph, M: dict[tuple[int, int], int]) -> nx.Graph:
@@ -16,7 +15,7 @@ def build_trivial_spanning_forest(G: nx.Graph, M: dict[tuple[int, int], int]) ->
     forest.add_nodes_from(G.nodes())
     ds = UnionFind(G.nodes())
     for u, v in G.edges():
-        if M.get(ed(u, v), 0) == 0:
+        if M.get((u, v), M.get((v, u), 0)) == 0:
             if ds[u] != ds[v]:
                 forest.add_edge(u, v)
                 ds.union(u, v)
@@ -423,7 +422,7 @@ if __name__ == "__main__":
     pos = nx.kamada_kawai_layout(grf)
     from spidercat.markings import GraphMarker
 
-    mrkr = GraphMarker(grf, max_marks=200)
+    mrkr = GraphMarker(grf, num_marks=len(grf))
     M = mrkr.find_solution(T=5)
 
     forest = build_trivial_spanning_forest(grf, M)
