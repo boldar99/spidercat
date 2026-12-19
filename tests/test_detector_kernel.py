@@ -27,7 +27,8 @@ def exhaustive(dem, probabilities):
                 mass *= 1 - p
         if detectors == 0:
             accepted[faults] = boundary
-            joint[boundary] += mass
+            other = boundary ^ (len(joint) - 1)
+            joint[min((boundary, other), key=lambda x: (x.bit_count(), x))] += mass
     return accepted, joint
 
 
@@ -48,7 +49,10 @@ class DetectorKernelTests(unittest.TestCase):
             for prob, detectors, marks in zip(p, dem.det_masks, dem.unfolded_obs_masks):
                 flip = (detectors << dem.num_qubits) | marks
                 mass = (1 - prob) * mass + prob * mass[indices ^ flip]
-            expected = mass[: 1 << dem.num_qubits]
+            expected = np.zeros(1 << dem.num_qubits)
+            for i, value in enumerate(mass[:len(expected)]):
+                other = i ^ (len(expected) - 1)
+                expected[min((i, other), key=lambda x: (x.bit_count(), x))] += value
             result = kernel.evaluate(p)
             np.testing.assert_allclose(result.joint_probabilities, expected, rtol=1e-12, atol=0)
 
@@ -90,10 +94,7 @@ class DetectorKernelTests(unittest.TestCase):
         result = kernel.evaluate(probs)
         silent = (1 - a) * ((1 - b) * (1 - c) + b * c)
         flip = a * (b * (1 - c) + (1 - b) * c)
-        np.testing.assert_allclose(result.joint_probabilities, [silent, flip])
-        folded = kernel.evaluate(probs, fold=True)
-        np.testing.assert_allclose(folded.joint_probabilities, [silent + flip, 0])
-        self.assertTrue(folded.folded)
+        np.testing.assert_allclose(result.joint_probabilities, [silent + flip, 0])
         self.assertEqual(dem.to_stim_dem(probs).num_errors, 3)
 
     def test_boundary_bits_and_complement_ties(self):
@@ -106,8 +107,7 @@ class DetectorKernelTests(unittest.TestCase):
             p = np.zeros(dem.num_edges)
             for i, idx in enumerate(dem.boundary_edge_indices):
                 p[idx] = (original >> i) & 1
-            self.assertEqual(kernel.evaluate(p).joint_probabilities[original], 1)
-            self.assertEqual(kernel.evaluate(p, fold=True).joint_probabilities[canonical], 1)
+            self.assertEqual(kernel.evaluate(p).joint_probabilities[canonical], 1)
 
     def test_no_marks_and_impossible_postselection(self):
         graph = nx.cycle_graph(3)
@@ -130,9 +130,9 @@ class DetectorKernelTests(unittest.TestCase):
         exported = result.to_independent_stim_dem()
         self.assertEqual(exported.num_detectors, 0)
         self.assertEqual(exported.num_observables, 3)
-        self.assertEqual(exported.num_errors, 7)
-        for mask, event in enumerate(exported, 1):
-            self.assertEqual(event.args_copy(), [1 / 8])
+        self.assertEqual(exported.num_errors, 3)
+        for mask, event in zip((1, 2, 4), exported, strict=True):
+            self.assertEqual(event.args_copy(), [1 / 4])
             self.assertEqual(sum(1 << t.val for t in event.targets_copy()), mask)
         quiet = kernel.evaluate(0).to_independent_stim_dem()
         self.assertEqual(quiet.num_errors, 0)

@@ -125,9 +125,8 @@ print(result.conditional_probabilities[3])  # only marks 0 and 1 flipped, given 
 ```
 
 Bit `i` refers to node `dem.mark_nodes[i]`. Entry `m` of `joint_probabilities` is
-$P(Dx=0, Lx=m)$ using the **unfolded** boundary masks, so individual ports keep
-their identities. Use `kernel.evaluate(p, fold=True)` to combine complements
-modulo the all-output cat stabilizer. The lighter mask receives the combined
+$P(Dx=0, [Lx]=[m])$ at the class representative and zero at its complement.
+Masks are always combined modulo the all-output cat stabilizer. The lighter mask receives the combined
 mass, with ties resolved by the smaller integer. Reuse the kernel with a scalar,
 a vector in `dem.edges` order, or an edge-to-probability dictionary.
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator
 from dataclasses import dataclass
 from itertools import combinations
 
@@ -10,7 +10,7 @@ import networkx as nx
 import numpy as np
 import stim
 
-from spidercat.fault_analysis import GraphDEM, GraphEdge
+from spidercat.fault_analysis import EdgeProbabilities, GraphDEM, fold_mask
 
 
 @dataclass(frozen=True)
@@ -18,12 +18,14 @@ class BoundaryDistribution:
     """Joint mass P(all detectors clear, boundary mask = m) indexed by m.
 
     Bit i names mark_nodes[i]. Entry zero includes every accepted identity
-    pattern. When folded, complementary masks share a single representative.
+    pattern. Complementary masks share a single representative.
     """
 
     mark_nodes: tuple[int, ...]
     joint_probabilities: np.ndarray
-    folded: bool
+    @property
+    def omitted_probability(self) -> float:
+        return 0.0
 
     @property
     def acceptance_probability(self) -> float:
@@ -110,23 +112,19 @@ class DetectorKernel:
 
     def evaluate(
         self,
-        probabilities: float | dict[GraphEdge, float] | Sequence[float] = 0.001,
+        probabilities: EdgeProbabilities = 0.001,
         *,
-        fold: bool = False,
         max_factor_bits: int = 22,
     ) -> BoundaryDistribution:
         """Sum exact independent Bernoulli edge probabilities over the kernel.
 
-        Probability inputs follow GraphDEM.to_stim_dem. The default keeps the
-        named legs in dem.unfolded_obs_masks. Set fold=True to identify masks
-        modulo the all-output cat stabilizer after combining the faults.
+        Probability inputs follow GraphDEM.to_stim_dem. Complementary masks
+        are identified after combining the faults.
 
         The largest product and the final dense table each require at most
         2**max_factor_bits entries. Multiple factors may coexist in memory.
         """
         probs = self.dem.edge_probabilities(probabilities)
-        if not all(0 <= p <= 1 for p in probs):
-            raise ValueError("Edge probabilities must be finite and in [0, 1].")
         if self.dem.num_qubits > max_factor_bits:
             raise ValueError(
                 f"Boundary table needs {self.dem.num_qubits} bits, "
@@ -156,15 +154,12 @@ class DetectorKernel:
         _, result = _multiply(factors, max_factor_bits)
         # Axis zero is the least significant boundary bit.
         joint = result.ravel(order="F")
-        if fold:
-            all_bits = len(joint) - 1
-            for low in range(len(joint) // 2):
-                high = low ^ all_bits
-                # Prefer the lighter representative, then the smaller integer.
-                keep, drop = (low, high) if low.bit_count() <= high.bit_count() else (high, low)
-                joint[keep] += joint[drop]
-                joint[drop] = 0
-        return BoundaryDistribution(self.dem.mark_nodes, joint, fold)
+        for low in range(len(joint) // 2):
+            keep = fold_mask(low, self.dem.num_qubits)
+            drop = keep ^ (len(joint) - 1)
+            joint[keep] += joint[drop]
+            joint[drop] = 0
+        return BoundaryDistribution(self.dem.mark_nodes, joint)
 
 
 def compute_detector_kernel(dem: GraphDEM) -> DetectorKernel:

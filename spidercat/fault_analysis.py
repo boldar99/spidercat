@@ -15,6 +15,17 @@ from spidercat.utils import ed
 BoundaryEdge = tuple[int, str]
 InternalEdge = tuple[int, int]
 GraphEdge = InternalEdge | BoundaryEdge
+EdgeProbabilities = float | dict[GraphEdge | int, float | Sequence[float]] | Sequence[float] | np.ndarray
+
+
+def fold_mask(mask: int, n: int) -> int:
+    """Return the lighter of a mask and its complement, breaking ties by integer value."""
+    if not 0 <= mask < 1 << n:
+        raise ValueError(f"Mask {mask} does not fit in {n} bits.")
+    complement = mask ^ ((1 << n) - 1)
+    if mask.bit_count() == complement.bit_count():
+        return min(mask, complement)
+    return mask if mask.bit_count() < complement.bit_count() else complement
 
 
 def make_boundary_edge(node: int) -> BoundaryEdge:
@@ -155,7 +166,7 @@ class GraphDEM:
 
     def edge_probabilities(
         self,
-        probabilities: float | dict[GraphEdge, float] | Sequence[float],
+        probabilities: EdgeProbabilities,
     ) -> list[float]:
         """Expand a scalar, edge mapping or vector in the order of `self.edges`.
 
@@ -185,11 +196,13 @@ class GraphDEM:
             if len(p_list) != self.num_edges:
                 raise ValueError(f"Expected {self.num_edges} probabilities, got {len(p_list)}")
 
+        if not all(0 <= p <= 1 for p in p_list):
+            raise ValueError("Edge probabilities must be finite and in [0, 1].")
         return p_list
 
     def to_stim_dem(
         self,
-        probabilities: float | dict[GraphEdge, float] | Sequence[float] = 0.001,
+        probabilities: EdgeProbabilities = 0.001,
         include_empty_errors: bool = False,
     ) -> stim.DetectorErrorModel:
         """
