@@ -556,42 +556,52 @@ class PrecomputedFaultTable:
         if mode not in ("boundary_weight", "fault_weight"):
             raise ValueError(f"Unknown mode: {mode!r}")
 
-        w_batch, is_1d = self._normalize_weights_array(edge_weights)
-        batch_size = w_batch.shape[0]
-        coeffs = np.zeros((batch_size, self.L), dtype=w_batch.dtype)
+        weights, single = self._normalize_weights_array(edge_weights)
+        coefficients = np.zeros((len(weights), self.L), dtype=weights.dtype)
+        for b, k, term in self._polynomial_terms(weights, include_boundary_faults=True):
+            degree = b if mode == "boundary_weight" else k
+            coefficients[:, degree - 1] += term
+        return coefficients[0] if single else coefficients
 
-        bnd_indices = list(self.dem.boundary_edge_indices)
-        w_bnd_all = w_batch[:, bnd_indices]
+    def evaluate_polynomial_matrix(
+        self,
+        edge_weights: dict | Sequence[int | float] | np.ndarray,
+        include_boundary_faults: bool = True,
+    ) -> np.ndarray:
+        """Weighted multiplicities by both boundary weight b and atomic weight k.
 
-        # 1. Purely boundary faults: e_1 .. e_L over all n boundary edge weights
-        esp_all = _elementary_symmetric_poly_2d(w_bnd_all, self.L)
-        coeffs[:, :] += esp_all[:, 1 : self.L + 1]
+        Entry [..., b-1, k-1] is the coefficient of p**k for output weight b.
+        One weight vector gives shape (L, L). A batch adds a leading axis.
+        Set include_boundary_faults=False to score only internal cuts.
+        """
+        weights, single = self._normalize_weights_array(edge_weights)
+        matrix = np.zeros((len(weights), self.L, self.L), dtype=weights.dtype)
+        for b, k, term in self._polynomial_terms(weights, include_boundary_faults):
+            matrix[:, b - 1, k - 1] += term
+        return matrix[0] if single else matrix
 
-        # 2. Internal cuts paired with elementary symmetric polynomials over remaining boundary edges
+    def _polynomial_terms(
+        self, weights: np.ndarray, include_boundary_faults: bool
+    ) -> Iterator[tuple[int, int, np.ndarray]]:
+        """Yield (boundary weight, fault weight, coefficient per candidate)."""
+        boundary = list(self.dem.boundary_edge_indices)
+        if include_boundary_faults:
+            pure = _elementary_symmetric_poly_2d(weights[:, boundary], self.L)
+            for degree in range(1, self.L + 1):
+                yield degree, degree, pure[:, degree]
+
         for cut in self.internal_cuts:
-            m_s = cut.bnd_weight
-            max_b = self.L - m_s
-            if max_b < 0:
+            internal = np.prod(weights[:, cut.edge_indices], axis=1)
+            if np.all(internal == 0):
                 continue
-
-            internal_prod = np.prod(w_batch[:, cut.edge_indices], axis=1)
-            if np.all(internal_prod == 0):
-                continue
-
-            if max_b == 0:
-                target_deg = m_s if mode == "boundary_weight" else cut.num_faults
-                if 1 <= target_deg <= self.L:
-                    coeffs[:, target_deg - 1] += internal_prod
-            else:
-                avail_cols = [bnd_indices[i] for i in cut.complement_bnd_bit_indices]
-                w_avail = w_batch[:, avail_cols]
-                esp_avail = _elementary_symmetric_poly_2d(w_avail, max_b)
-                for b in range(max_b + 1):
-                    target_deg = (m_s + b) if mode == "boundary_weight" else (cut.num_faults + b)
-                    if 1 <= target_deg <= self.L:
-                        coeffs[:, target_deg - 1] += internal_prod * esp_avail[:, b]
-
-        return coeffs[0] if is_1d else coeffs
+            b, k = cut.bnd_weight, cut.num_faults
+            yield b, k, internal
+            if include_boundary_faults and b < self.L:
+                # Choose extra faults only outside the marked side of the cut.
+                available = [boundary[i] for i in cut.complement_bnd_bit_indices]
+                extras = _elementary_symmetric_poly_2d(weights[:, available], self.L - b)
+                for extra in range(1, self.L - b + 1):
+                    yield b + extra, k + extra, internal * extras[:, extra]
 
     def format_polynomial(
         self,
