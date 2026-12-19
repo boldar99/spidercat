@@ -26,6 +26,7 @@ from spidercat.markings import find_marking_property_violation
 from spidercat.spanning_tree import build_trivial_spanning_forest, build_min_diameter_spanning_tree, \
     match_forest_leaves_to_marked_edges, find_min_height_roots
 from spidercat.utils import graph_exists_with_girth, load_solution_triplet, get_assets_dir
+from spidercat.verify import verify_preparation
 
 cwd = Path(__file__).parent
 
@@ -176,12 +177,16 @@ def cat_state_FT(
 
     if n < 1:
         raise ValueError
-    if n <= 3:
-        return {1: unflagged_cat(n)}
-    if n <= 5 or T == 1:
-        return {1: one_flagged_cat(n)}
-    if n == 6:
-        return {1: cat_state_6()}
+    if n <= 6 or T == 1:
+        if n <= 3:
+            circuit = unflagged_cat(n)
+        elif n <= 5 or T == 1:
+            circuit = one_flagged_cat(n)
+        else:
+            circuit = cat_state_6()
+        if run_verification and n >= 3:
+            verify_preparation(circuit, n, t)
+        return {1: circuit}
 
     E, N = minimum_E_and_V(n, T)
 
@@ -208,7 +213,7 @@ def cat_state_FT(
     G, forests, M = solution_triplet
     if sum(M.values()) != n:
         return {}
-    if run_verification:
+    if run_verification and any(p != 1 for p in forests):
         violations = find_marking_property_violation(G, M, T)
 
         if violations is not None:
@@ -218,20 +223,22 @@ def cat_state_FT(
             print("Violations:", violations)
             print("pos =", nx.circular_layout(G))
 
-            draw_spanning_forest_solution(G, forests[0], M)
+            draw_spanning_forest_solution(G, next(iter(forests.values())), M)
             raise AssertionError
 
     circs = {}
     for p, H in forests.items():
         matchings = match_forest_leaves_to_marked_edges(G, H, M)
         roots = find_min_height_roots(H)
-        save_stim_circuit_data(G, H, M, matchings, t, n, p)
         circs[p] = extract_circuit_rooted(G, H, roots, M, matchings, verbose=False)
+        if run_verification and p == 1:
+            verify_preparation(circs[p], n, t)
+        save_stim_circuit_data(G, H, M, matchings, t, n, p)
 
     return circs
 
 
-def process_cell(n, t, ps, replace=False):
+def process_cell(n, t, ps, replace=False, run_verification=False):
     # Check if file exists
     all_exists = True
     for p in ps:
@@ -239,10 +246,13 @@ def process_cell(n, t, ps, replace=False):
             get_assets_dir() / "circuits" / f"cat_state_t{t}_n{n}_p{p}.stim"
         ).is_file()
     if not replace and all_exists:
+        if run_verification and 1 in ps:
+            path = get_assets_dir() / "circuits" / f"cat_state_t{t}_n{n}_p1.stim"
+            verify_preparation(stim.Circuit.from_file(path), n, t)
         return " X "
 
     # Generate circuit
-    circs = cat_state_FT(n, t, ps, run_verification=False, replace=replace)
+    circs = cat_state_FT(n, t, ps, run_verification=run_verification, replace=replace)
 
     # Handle failure to generate
     if not circs:
@@ -269,8 +279,12 @@ def process_cell(n, t, ps, replace=False):
 
 
 if __name__ == "__main__":
+    import argparse
     import time
 
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--verify", action="store_true", help="Check p=1 preparations, including cached files")
+    args = parser.parse_args()
     start_time = time.time()
 
     init_circuits_folder()
@@ -300,7 +314,7 @@ if __name__ == "__main__":
         # Dispatch individually because search times vary widely. Yield in column order.
         results_generator = Parallel(
             n_jobs=workers, batch_size=1, max_nbytes=None, return_as="generator"
-        )(delayed(process_cell)(n, t, PS, replace=False) for n in ns)
+        )(delayed(process_cell)(n, t, PS, replace=False, run_verification=args.verify) for n in ns)
         for cell_str in results_generator:
             print(cell_str, end='', flush=True)
         print()

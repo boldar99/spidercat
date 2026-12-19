@@ -48,3 +48,34 @@ Some demos and experimental ideas can be found in the `notebooks` folder:
  - `random.ipynb`: Experiments with random graph constructions.
  - `shor_syndrome_measurement.ipynb`: Explores Shor-style syndrome measurement.
  - `syndrome_measurement.ipynb`: Demonstrates syndrome measurement techniques.
+
+## Checking single-tree preparations
+
+Run `python -m spidercat.generate --verify` to check the configured sweep,
+including cached `p=1` circuits. To check just one saved circuit, run
+
+```sh
+python -m spidercat.verify spidercat/assets/circuits/cat_state_t10_n100_p1.stim --n 100 --t 10
+```
+
+For each fault weight $w \le t$, a preparation must signal a detector or
+leave at most $w$ flipped data bits, identifying complementary masks via
+the cat stabilizer $X^{\otimes n}$. This is the [SpiderCat no-spread
+condition](https://arxiv.org/abs/2603.05391). A single output flip is
+allowed at weight one. A distance search that treats every output flip as
+a logical failure would measure a different quantity.
+
+The checker accepts ideal single-root circuits with data qubits first and
+individual postselection detectors. It reads the Stim gates independently
+of the saved JSON. It checks the ideal stabilizers, then reconstructs the
+marked graph, excludes nonlocal cuts with PySAT and checks the incident
+marks on all relevant local trees. Small cases use exhaustive Stim fault
+signatures. A structural rejection means the proof does not apply. It need
+not be an explicit fault that spreads.
+
+For effective $T=9$ or $11$, the generator splits the numbered cycle into
+unmarked paths of at least four or five vertices respectively. For $T=10$
+it searches for unmarked trees of four and five vertices, with no edges
+between distinct four-vertex trees. These are sufficient constructions.
+A dash in the table means no target circuit was generated for that cell.
+In particular, exhausting a search budget does not prove nonexistence.

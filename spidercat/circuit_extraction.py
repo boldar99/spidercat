@@ -437,10 +437,13 @@ def one_flagged_cat(n):
 
 
 def cat_state_6():
+    # As for the graph circuits, output data first and postselect both flags.
     return stim.Circuit("""
-        H 2
-        CNOT 2 3 2 1 2 4 2 0 2 5 2 6 2 1 2 7 2 0
-        M 0 1 
+        H 0
+        CNOT 0 1 0 7 0 2 0 6 0 3 0 4 0 7 0 5 0 6
+        M 6 7
+        DETECTOR rec[-2]
+        DETECTOR rec[-1]
     """)
 
 
