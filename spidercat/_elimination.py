@@ -73,6 +73,15 @@ def _multiply(factors: list[Factor], threshold: int | None, max_bytes: int) -> F
 
 
 @dataclass(frozen=True)
+class Conditional:
+    """P(vertex = 1 | remaining neighbours) for one reverse-sampling step."""
+
+    vertex: int
+    neighbours: tuple[int, ...]
+    probability: np.ndarray
+
+
+@dataclass(frozen=True)
 class InternalPlan:
     """Kernel coordinates 0..n-1 are output bits. The rest label free vertices."""
 
@@ -158,6 +167,8 @@ class InternalPlan:
         factors: list[Factor],
         max_bytes: int,
         threshold: int | None = None,
+        *,
+        conditionals: list[Conditional] | None = None,
     ) -> np.ndarray:
         """Sum over internal sides. Only the count axis remains."""
         for v in self.order:
@@ -166,5 +177,11 @@ class InternalPlan:
             product = _multiply(incident, threshold, max_bytes)
             remaining = tuple(u for u in product.axes if u != v)
             values = product.values.sum(axis=1 + product.axes.index(v))
+            if conditionals is not None:
+                # Only internal Bernoulli factors are present during sampling.
+                # Zero-mass neighbours can never be sampled in the reverse pass.
+                one = product.values[0].take(1, axis=product.axes.index(v))
+                probability = np.divide(one, values[0], out=np.zeros_like(one), where=values[0] > 0)
+                conditionals.append(Conditional(v, remaining, probability))
             factors.append(Factor(remaining, values, product.legs))
         return _multiply(factors, threshold, max_bytes).values

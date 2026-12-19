@@ -10,7 +10,7 @@ from itertools import combinations
 import networkx as nx
 import numpy as np
 
-from spidercat._elimination import DEFAULT_FACTOR_BYTES, InternalPlan, bins
+from spidercat._elimination import DEFAULT_FACTOR_BYTES, Conditional, InternalPlan, bins
 from spidercat._supports import accepted_supports, boundary_mask
 from spidercat.distributions import (
     BoundaryDistribution,
@@ -55,6 +55,65 @@ class DetectorKernel:
     @property
     def dimension(self) -> int:
         return len(self.basis_masks)
+
+    def acceptance_probability(
+        self,
+        probabilities: EdgeProbabilities = 0.001,
+        *,
+        max_factor_bytes: int = DEFAULT_FACTOR_BYTES,
+    ) -> float:
+        """Boundary faults cannot trigger detectors, so sum just the internal factors."""
+        rates = self.dem.edge_probabilities(probabilities)
+        factors = self._internal.internal_factors(rates)
+        return float(self._internal.contract(factors, max_factor_bytes)[0])
+
+    def sample_accepted(
+        self,
+        probabilities: EdgeProbabilities = 0.001,
+        *,
+        shots: int,
+        batch_size: int = 250_000,
+        seed: int | None = None,
+        max_factor_bytes: int = DEFAULT_FACTOR_BYTES,
+    ) -> np.ndarray:
+        """Draw folded output rows of shape (shots, n) conditional on acceptance.
+
+        Each row is one categorical sample. The batch size limits scratch
+        space, while the returned array stores all requested rows.
+        """
+        _check_limit(shots, "shots")
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive.")
+        rates = self.dem.edge_probabilities(probabilities)
+        factors = self._internal.internal_factors(rates)
+        steps: list[Conditional] = []
+        acceptance = self._internal.contract(factors, max_factor_bytes, conditionals=steps)
+        if acceptance[0] == 0:
+            raise ValueError("Cannot condition on zero acceptance probability.")
+
+        rng = np.random.default_rng(seed)
+        n = self.dem.num_qubits
+        samples = np.empty((shots, n), dtype=bool)
+        for start in range(0, shots, batch_size):
+            batch = samples[start : start + batch_size]
+            sides = {}
+            for step in reversed(steps):
+                # Each neighbour was eliminated later and has already been drawn.
+                index = tuple(sides[v] for v in step.neighbours)
+                p = step.probability[index]
+                sides[step.vertex] = (rng.random(len(batch)) < p).astype(np.int8)
+
+            for bit, edge in enumerate(self.dem.boundary_edge_indices):
+                axes = self._edge_axes[edge]
+                side = sides[axes[1]] if len(axes) == 2 else 0
+                batch[:, bit] = side ^ (rng.random(len(batch)) < rates[edge])
+
+            if n:
+                weight = batch.sum(axis=1)
+                # On ties the smaller integer has its most significant bit clear.
+                flip = (2 * weight > n) | ((2 * weight == n) & batch[:, -1])
+                batch ^= flip[:, None]
+        return samples
 
     def factor_bytes(self, threshold: int | None = None, *, fixed_mask: bool = False) -> int:
         """Largest single product for weights or one specified mask, excluding overhead."""
