@@ -165,8 +165,8 @@ class DetectorKernel:
         """Sum all accepted fault orders by folded weight, with an optional exact tail."""
         _check_limit(threshold, "threshold")
         n = self.dem.num_qubits
-        if threshold is not None and threshold > n // 2:
-            raise ValueError("threshold must be at most floor(n/2).")
+        if threshold is not None and 8 * (threshold + 2) > max_factor_bytes:
+            raise MemoryError("Threshold output exceeds max_factor_bytes.")
         rates = self.dem.edge_probabilities(probabilities)
         factors = self._internal.edge_factors(rates) + self._internal.boundary_factors(rates)
         mass = self._internal.contract(factors, max_factor_bytes, threshold)

@@ -18,11 +18,10 @@ if TYPE_CHECKING:
 
 
 def _cnot_graph(circuit: stim.Circuit, n: int):
-    """Each CNOT is a vertex. Successive gates on a data wire form tree edges."""
+    """Follow each live wire until it becomes an output or closes a flag cycle."""
     graph = nx.Graph()
     tree = nx.Graph()
     last_gate = {}
-    first_flag_gate = {}
     flag_edges = {}
     measurements = []
     detectors = []
@@ -37,25 +36,23 @@ def _cnot_graph(circuit: stim.Circuit, n: int):
                 vertex = len(graph)
                 graph.add_node(vertex)
                 tree.add_node(vertex)
-                if a >= n or (vertex and a not in last_gate):
-                    raise ValueError("Expected one cat fanout with data wires as controls.")
+                if (vertex and a not in last_gate) or b in flag_edges:
+                    raise ValueError("Expected one fanout without reuse of completed flags.")
                 if a in last_gate:
                     graph.add_edge(last_gate[a], vertex)
                     tree.add_edge(last_gate[a], vertex)
                 last_gate[a] = vertex
-                if b < n:
-                    if b in last_gate:
-                        raise ValueError("A data target must be fresh.")
+                if b not in last_gate:
+                    # A new flag can also act as a control before it closes.
                     last_gate[b] = vertex
-                elif b not in first_flag_gate:
-                    first_flag_gate[b] = vertex
+                elif b < n:
+                    raise ValueError("A data target must be fresh.")
                 else:
-                    # The two CNOTs touching a flag close one fundamental cycle.
-                    first = first_flag_gate.pop(b)
-                    if graph.has_edge(first, vertex) or b in flag_edges:
-                        raise ValueError("Expected two separated interactions per flag.")
-                    flag_edges[b] = (first, vertex)
-                    graph.add_edge(first, vertex)
+                    previous = last_gate.pop(b)
+                    if graph.has_edge(previous, vertex):
+                        raise ValueError("Parallel flag edges require a multigraph.")
+                    flag_edges[b] = (previous, vertex)
+                    graph.add_edge(previous, vertex)
         elif op.name == "M":
             measurements.extend(t.value for t in targets)
         elif op.name == "DETECTOR":
@@ -66,15 +63,23 @@ def _cnot_graph(circuit: stim.Circuit, n: int):
             raise ValueError(f"Unsupported preparation instruction {op.name}.")
 
     if (
-        first_flag_gate
-        or sorted(flag_edges) != sorted(detectors)
-        or len(set(last_gate.values())) != n
+        sorted(flag_edges) != sorted(detectors)
+        or sorted(last_gate) != list(range(n))
         or measurements[-n:] != list(range(n))
         or sorted(measurements[:-n]) != sorted(flag_edges)
     ):
         raise ValueError("Expected flags followed by distinct data outputs in wire order.")
 
-    wire = {vertex: qubit for qubit, vertex in last_gate.items()}
+    wire = {}
+    for qubit, vertex in last_gate.items():
+        # When both outputs leave the same final gate, add a leaf so each
+        # mark still names one leg. Its effect duplicates a boundary fault.
+        if vertex in wire:
+            leaf = len(graph)
+            graph.add_edge(vertex, leaf)
+            tree.add_edge(vertex, leaf)
+            vertex = leaf
+        wire[vertex] = qubit
     nx.set_node_attributes(graph, {v: True for v in wire}, "is_mark")
     dem = build_graph_dem(graph, tree, root=0)
     detector_id = {flag_edges[q]: i for i, q in enumerate(detectors)}
@@ -141,7 +146,7 @@ class MatchedCircuit:
 def match_circuit(info: SimulationInfo) -> MatchedCircuit:
     """Match every Stim event by detector and relative output signature.
 
-    Assumes one cat fanout, fresh data targets and two interactions per flag.
+    Assumes one cat fanout, fresh data targets and two target uses per flag.
     Reject unmatched signatures instead of silently approximating the noise.
     """
     if info.basis != "Z" or info.n < 2:

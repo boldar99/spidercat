@@ -9,7 +9,7 @@ from spidercat.simulate import SimulationInfo
 
 class CircuitMatchTests(unittest.TestCase):
     def test_stim_recurrence_and_mark_order(self):
-        for n, t in [(7, 2), (10, 3), (12, 2)]:
+        for n, t in [(3, 5), (4, 1), (6, 2), (12, 1), (7, 2), (10, 3), (12, 2)]:
             info = SimulationInfo.init("spider-cat", n, t, 0.001, 1, "Z")
             matched = match_circuit(info)
             reference = matched.reference_distribution()
@@ -23,7 +23,10 @@ class CircuitMatchTests(unittest.TestCase):
                 if mask.bit_count() > t
             )
             actual = matched.kernel.failure_probability(matched.rates, threshold=t)
-            self.assertAlmostEqual(actual / expected, 1)
+            if expected:
+                self.assertAlmostEqual(actual / expected, 1)
+            else:
+                self.assertEqual(actual, 0)
             with self.assertRaisesRegex(ValueError, "max_state_bits"):
                 matched.reference_distribution(max_state_bits=1)
 
