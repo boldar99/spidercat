@@ -1,3 +1,8 @@
+from spidercat.detector_kernel import (
+    BoundaryDistribution,
+    DetectorKernel,
+    compute_detector_kernel,
+)
 from spidercat.fault_analysis import (
     BoundaryEdge,
     GraphDEM,
@@ -25,7 +30,9 @@ from spidercat.weight_optimization import (
 )
 
 __all__ = [
+    "BoundaryDistribution",
     "BoundaryEdge",
+    "DetectorKernel",
     "EdgeWeightValue",
     "FlagEdgeConstraint",
     "GraphDEM",
@@ -40,6 +47,7 @@ __all__ = [
     "build_graph_dem",
     "build_weight_space",
     "compute_boundary_fault_table",
+    "compute_detector_kernel",
     "compute_polynomial_score",
     "exhaustive_weight_search",
     "greedy_weight_search",

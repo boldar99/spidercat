@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 import itertools
 import math
-from typing import Iterable, Iterator, Literal, Sequence
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
+from typing import Literal
 
 import networkx as nx
 import numpy as np
@@ -60,8 +61,7 @@ def _complete_spanning_tree(G_exp: nx.Graph, F_exp: nx.Graph) -> nx.Graph:
             meta.add_edge(cu, cv, bridge=(u, v))
 
     root_cid = min(meta.nodes())
-    preds = dict(nx.bfs_predecessors(meta, root_cid))
-    for cid, pred_cid in preds.items():
+    for pred_cid, cid in nx.bfs_edges(meta, root_cid):
         u, v = meta[pred_cid][cid]["bridge"]
         T.add_edge(u, v)
 
@@ -153,14 +153,15 @@ class GraphDEM:
         obs_ids = [j for j in range(self.num_qubits) if (o_mask >> j) & 1]
         return det_ids, obs_ids
 
-    def to_stim_dem(
+    def edge_probabilities(
         self,
-        probabilities: float | dict[GraphEdge, float] | Sequence[float] = 0.001,
-        include_empty_errors: bool = False,
-    ) -> stim.DetectorErrorModel:
-        """
-        Converts this graph-forest DEM into a `stim.DetectorErrorModel`.
-        Each edge `e` produces an `error(p_e) D... L...` instruction.
+        probabilities: float | dict[GraphEdge, float] | Sequence[float],
+    ) -> list[float]:
+        """Expand a scalar, edge mapping or vector in the order of `self.edges`.
+
+        Internal edges can be given in either orientation. Boundary edges
+        may be keyed by node ID. For a split edge, a sequence in the mapping
+        is summed into the single edge probability used by the graph DEM.
         """
         if isinstance(probabilities, (float, int, np.floating, np.integer)):
             p_list = [float(probabilities)] * self.num_edges
@@ -184,6 +185,18 @@ class GraphDEM:
             if len(p_list) != self.num_edges:
                 raise ValueError(f"Expected {self.num_edges} probabilities, got {len(p_list)}")
 
+        return p_list
+
+    def to_stim_dem(
+        self,
+        probabilities: float | dict[GraphEdge, float] | Sequence[float] = 0.001,
+        include_empty_errors: bool = False,
+    ) -> stim.DetectorErrorModel:
+        """
+        Converts this graph-forest DEM into a `stim.DetectorErrorModel`.
+        Each edge `e` produces an `error(p_e) D... L...` instruction.
+        """
+        p_list = self.edge_probabilities(probabilities)
         dem = stim.DetectorErrorModel()
         for idx, p in enumerate(p_list):
             if p <= 0:

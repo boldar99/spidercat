@@ -23,6 +23,8 @@ The core code for generating $\textsf{CAT}$ states is located in the `spidercat`
  - `benchmark.py`: Benchmarks different spanning forests.
  - `circuit_extraction.py`: Contains the code necessary to extract a circuit from a graph, a spanning forest, roots for the trees in the forest, markings on the graph, and perfect matchings from leaves to markings. Note that the paper primarily describes methods using a spanning tree, in which case the spanning forest has a single component.
  - `draw.py`: Functions to visualize the data structures used for $\textsf{CAT}$ state extraction.
+ - `detector_kernel.py`: [Compute the boundary distribution after local flag postselection](#detector-kernel).
+ - `fault_analysis.py`: Build a graph detector error model (DEM) or a filtered fault table for weight optimization.
  - `graphs_amsterdam.py`: An experimental method for generating high-$t$ $\textsf{CAT}$ states by construction.
  - `graphs_circular.py`: Methods for generating solutions based on Hamiltonian graphs.
  - `graphs_random.py`: Implements the hill-climbing algorithm described in the paper to generate graphs with no non-local cuts.
@@ -96,3 +98,55 @@ it searches for unmarked trees of four and five vertices, with no edges
 between distinct four-vertex trees. These are sufficient constructions.
 A dash in the table means no target circuit was generated for that cell.
 In particular, exhausting a search budget does not prove nonexistence.
+
+## Detector kernel
+
+Given a graph DEM, `compute_detector_kernel(dem)` describes every edge subset that
+flips zero detectors, including the empty set and faults with no boundary effect.
+Use `evaluate` to sum their probabilities by boundary mask. This example uses
+the saved 12-leg spider and independent edge faults at probability 0.001.
+
+```python
+from spidercat import build_graph_dem, compute_detector_kernel
+from spidercat.circuit_extraction import expand_graph_and_forest
+from spidercat.spanning_tree import inject_root_nodes
+from spidercat.utils import load_solution_triplet
+
+graph, forest = expand_graph_and_forest(*load_solution_triplet(12, 2, 1))
+roots = inject_root_nodes(graph, forest)
+dem = build_graph_dem(graph, forest, root=roots)
+kernel = compute_detector_kernel(dem)
+result = kernel.evaluate(0.001)
+
+print(1 << kernel.dimension)           # 268435456 accepted edge subsets
+print(result.acceptance_probability)   # about 0.98119
+print(len(result.joint_probabilities)) # 4096 boundary masks
+print(result.conditional_probabilities[3])  # only marks 0 and 1 flipped, given acceptance
+```
+
+Bit `i` refers to node `dem.mark_nodes[i]`. Entry `m` of `joint_probabilities` is
+$P(Dx=0, Lx=m)$ using the **unfolded** boundary masks, so individual ports keep
+their identities. Use `kernel.evaluate(p, fold=True)` to combine complements
+modulo the all-output cat stabilizer. The lighter mask receives the combined
+mass, with ties resolved by the smaller integer. Reuse the kernel with a scalar,
+a vector in `dem.edges` order, or an edge-to-probability dictionary.
+
+The cycle detectors vanish exactly on internal cuts. Fixing the root on side
+zero counts each cut once. A boundary bit equals the side of its marked vertex
+XOR its boundary-edge fault. The evaluator sums over vertex sides locally, using
+$p_e$ for a fault and $1-p_e$ for its absence. Overlapping configurations are
+counted exactly once. The dense output has $2^n$ entries for $n$ legs. The
+default `max_factor_bits=22` limits each intermediate product and the output
+to $2^{22}$ entries. Raise it only when the larger tables fit in memory.
+
+For small graphs, `kernel.iter_faults()` yields every `(edge_mask, boundary_mask)`
+pair. Bit `j` of the edge mask refers to `dem.edges[j]`. Enumeration takes
+$2^{|V|-1+n}$ steps. The filtered `compute_boundary_fault_table` used for
+weight optimization omits some of these configurations.
+
+For an **approximate** detector-free Stim model, use
+`result.to_independent_stim_dem()`. Each nonzero output mask becomes an
+independent error with its conditional probability. Stim may fire several
+together. Use the table itself when the exact categorical distribution matters,
+and keep the acceptance probability separately. The local model assumes
+independent graph edges and leaves inter-spider CNOT correlations to the caller.
