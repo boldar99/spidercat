@@ -15,6 +15,9 @@ By encoding the construction of optimal graphs as a constraint satisfaction prob
 
 [Offline review of generation, markings, verification and resource counts](review/README.md)
 
+[Stochastic noise guide and API comparison](review/05-noise.md) ·
+[Worked example](review/noise_example.py) · [Memory estimates for archived circuits](review/noise-memory.csv)
+
 ## Repository Structure
 
 The core code for generating $\textsf{CAT}$ states is located in the `spidercat` folder. This folder contains the implementation of the methods, as well as scripts used to obtain new circuits, simulations, and visualizations.
@@ -100,6 +103,24 @@ A dash in the table means no target circuit was generated for that cell.
 In particular, exhausting a search budget does not prove nonexistence.
 
 ## Detector kernel
+
+For a standalone cat failure rate, compute the weight tail directly. The
+[offline walkthrough](review/05-noise.md) covers circuit matching, Monte Carlo,
+exact and truncated distributions, conditional sampling, irreducible models
+and the polynomial score. Run `python -m review.noise_example` from this directory.
+
+```python
+from spidercat import match_circuit
+from spidercat.simulate import SimulationInfo
+
+info = SimulationInfo.init("spider-cat", 12, 2, 0.001, 1, "Z")
+case = match_circuit(info)
+tail = case.kernel.weight_distribution(case.rates, threshold=2)
+print(tail.acceptance_probability)  # 0.9818304184532363
+print(tail.probability_above(2))    # 9.249100372955665e-08
+```
+
+### Working from a graph
 
 Given a graph DEM, `compute_detector_kernel(dem)` describes every edge subset that
 flips zero detectors, including the empty set and faults with no boundary effect.

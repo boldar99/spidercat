@@ -1,5 +1,8 @@
 # SpiderCat · Offline review
 
+**For stochastic noise start at [chapter 5](05-noise.md).** Chapters 5–7
+are independent of the earlier generation and verification sweep.
+
 **Start with [the flag heatmap](../plots/flag_heatmap.pdf) and
 [the CNOT heatmap](../plots/cnot_heatmap.pdf).** Pick `n = 100` in the
 second panel. At `t = 9` the preparation uses 68 flags and 235 CNOTs.
@@ -18,12 +21,53 @@ are local. You can read them in any text editor. Running the code is optional.
 | [2 · Marking](02-marking.md) | Why does splitting a cycle work at 9 and what changes at 10? | [markings.py](../spidercat/markings.py), [tests](../tests/test_markings.py) |
 | [3 · Verification](03-verification.md) | What does passing the checker actually mean? | [verify.py](../spidercat/verify.py), [negative tests](../tests/test_verify.py) |
 | [4 · Results](04-results.md) | Which gaps are worth investigating and how do I reproduce the counts? | [visualise.py](../spidercat/visualise.py), [all cells](coverage.csv) |
+| [5 · Stochastic noise](05-noise.md) | How do circuit p, graph rates and conditional error probabilities differ? | [Worked example](noise_example.py), [circuit matcher](../spidercat/circuit_dem.py) |
+| [6 · Elimination](06-elimination.md) | Why do weight-only calculations and direct sampling work? | [Kernel](../spidercat/detector_kernel.py), [factors](../spidercat/_elimination.py) |
+| [7 · Approximations](07-approximations.md) | Which terms does each cutoff drop? | [Support search](../spidercat/_supports.py), [irreducible events](../spidercat/irreducible.py) |
 
 For a short review, read the first worked example in chapter 1, the
 odd and even constructions in chapter 2, then the first section of
 chapter 3. For a line-by-line review, follow the commits below.
 
-## Local history
+## Stochastic noise review
+
+Use `4991a021` as the base of the noise changes. The first commit below
+captures the earlier working tree. In the second, stabiliser merging becomes
+automatic. Use the final API in chapter 5 when running examples.
+
+| Commit | Review focus |
+|---|---|
+| `f86994e3` | Kernel coordinates, dense probabilities and exhaustive checks |
+| `13e1a1f4` | Automatic complement merging and shared validation of input rates |
+| `02b01afd` | Exact folded weights and pooled tail |
+| `c8734cd2` | Selected classes, atomic cutoff and missing mass |
+| `290d79d5` | Reverse sampling of accepted outputs |
+| `49ba1b12` | Minimal supports and the independent-event approximation |
+| `16dc64be` | Comparable circuit and DEM shot counts |
+| `f1074e46` | Matching noisy circuit signatures and an independent reference |
+| `d76fbcf7` | Polynomial matrix by boundary and fault weight |
+| `20407d09` | Shared elimination code and dry-run memory estimates |
+| `7c3e8810` | Temporary flag controls and shared final gates |
+| `888865cf` | Worked example, survey and validation data |
+
+```sh
+git log --oneline --reverse 4991a021..HEAD
+git diff 4991a021..HEAD -- spidercat tests
+python -m review.noise_example
+python -m review.noise_memory --evaluate > /tmp/spidercat-memory.csv
+```
+
+The [survey script](noise_memory.py) matched **815** p1 circuits to
+their graph DEMs at p = 0.001 with Z readout. It evaluated **640** threshold
+calculations under the default 64 MiB per-factor guard. In **148** cases
+it also checked the acceptance and tail against the dense kernel. In **131**
+of those it compared the whole mask distribution with an independent
+Stim DEM recurrence. All comparisons passed with relative tolerance 1e-11.
+Blank fields in [the results](noise-memory.csv) are unmeasured. A successful
+signature match alone gives no numerical cross-check for a large case.
+The byte columns are integers. Use Python integers for the largest estimates.
+
+## Generation and verification history
 
 The review branch `codex/spidercat-offline-review` starts at `1675baf1`.
 That existing commit contains the periodic LCF search, shared cubic
@@ -67,7 +111,7 @@ python -m unittest discover -s tests
 python -m spidercat.verify spidercat/assets/circuits/cat_state_t7_n24_p1.stim --n 24 --t 7
 ```
 
-The isolated branch has 28 tests. The first eight changes were tested
+The original generation review had 28 tests. The first eight changes were tested
 individually from clean exports. A separate run checked the 815 saved
 circuits and both examples against the verifier. The recorded counts
 and file hashes are in [coverage.csv](coverage.csv) and the
