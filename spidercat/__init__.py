@@ -17,6 +17,7 @@ from spidercat.fault_analysis import (
     normalize_edge,
 )
 from spidercat.irreducible import IndependentBoundaryModel, IrreducibleFaults
+from spidercat.monte_carlo import SimulationResult, simulate_circuit, simulate_dem
 from spidercat.weight_optimization import (
     EdgeWeightValue,
     FlagEdgeConstraint,
@@ -46,6 +47,7 @@ __all__ = [
     "NodeDecision",
     "PrecomputedFaultTable",
     "SimulatedAnnealingResult",
+    "SimulationResult",
     "SparseBoundaryDistribution",
     "WeightCandidate",
     "WeightDistribution",
@@ -59,5 +61,7 @@ __all__ = [
     "greedy_weight_search",
     "make_boundary_edge",
     "normalize_edge",
+    "simulate_circuit",
+    "simulate_dem",
     "simulated_annealing_weight_search",
 ]

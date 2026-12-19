@@ -126,8 +126,10 @@ def add_measurements(circ: stim.Circuit, n: int, method: str, basis="Z"):
         circ.append("M" if basis == "Z" else "MX", range(n))
 
 
-def run_simulation(simulation_info: SimulationInfo):
-    sampler = simulation_info.circuit.compile_sampler()
+def run_simulation(simulation_info: SimulationInfo, *, batch_size: int = 250_000, seed: int | None = None):
+    if not isinstance(batch_size, int) or batch_size <= 0:
+        raise ValueError("batch_size must be a positive integer.")
+    sampler = simulation_info.circuit.compile_sampler(seed=seed)
     converter = (
         simulation_info.circuit.compile_m2d_converter()
         if simulation_info.method in ("spider-cat", "spider-cat-old", "spider-cat-optimized")
@@ -136,11 +138,10 @@ def run_simulation(simulation_info: SimulationInfo):
 
     total_accepted = 0
     total_error_counts: dict[int, int] = {}
-    chunk_size = 250_000  # Keeps working set inside L3 cache (~30 MB per worker)
     remaining = simulation_info.num_samples
 
     while remaining > 0:
-        cur_shots = min(chunk_size, remaining)
+        cur_shots = min(batch_size, remaining)
         remaining -= cur_shots
 
         samples = sampler.sample(cur_shots)
