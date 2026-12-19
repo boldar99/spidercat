@@ -82,6 +82,17 @@ class GraphMarkerTests(unittest.TestCase):
                 self.assertEqual({e for e, m in marks.items() if not m}, set(assumptions))
                 self.assert_local_bounds(graph, marks, 7)
 
+    def test_large_threshold_forest_markings(self):
+        for t, n, order in [(8, 54, 70), (9, 52, 70), (9, 100, 134)]:
+            with self.subTest(t=t, n=n):
+                graph = load_solution_triplet(n, t, 1)[0]
+                self.assertEqual(len(graph), order)
+                marker = GraphMarker(graph, num_marks=n)
+                with patch.object(marker, "_solve_cnf", side_effect=AssertionError):
+                    marks = marker.find_solution(t)
+                self.assertEqual(sum(marks.values()), n)
+                self.assert_local_bounds(graph, marks, t)
+
     def test_t6_girth_seven_witness_accepts_27_marks(self):
         graph = known_cubic_graph(30, 7, circular=True)
         self.assertEqual(nx.girth(graph), 7)
