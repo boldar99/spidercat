@@ -13,6 +13,8 @@ In this paper, we constructively find optimal circuits for $\textsf{CAT}$ states
 
 By encoding the construction of optimal graphs as a constraint satisfaction problem we find explicit constructions for circuits that match this lower bound on CNOT count for all $n\leq50$ and $t \leq 5$ and for nearly all pairs $(n,t)$ with $n\leq 100$ and $t\leq 5$ or $n\leq 50$ and $t\leq 7$, significantly extending the regimes that were achievable by previous methods and improving the resource counts for existing constructions. We additionally show how to trade CNOT count against depth, allowing us to construct constant-depth fault-tolerant implementations using $O(n)$ ancilla and $O(n)$ CNOT gates.
 
+[Offline review of generation, markings, verification and resource counts](review/README.md)
+
 ## Repository Structure
 
 The core code for generating $\textsf{CAT}$ states is located in the `spidercat` folder. This folder contains the implementation of the methods, as well as scripts used to obtain new circuits, simulations, and visualizations.
