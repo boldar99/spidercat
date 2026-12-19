@@ -6,6 +6,7 @@ import networkx as nx
 
 from spidercat import graphs_circular as circular
 from spidercat.graphs_random import generate_3regular_graph_with_no_nonlocal_t_cut
+from spidercat.markings import GraphMarker
 from spidercat.nonlocal_cut import has_small_nonlocal_cut
 
 
@@ -46,6 +47,28 @@ class CircularGraphTests(unittest.TestCase):
         for n, g in [(4, 2), (6, 4), (8, 4), (10, 4)]:
             with self.subTest(n=n):
                 self.assert_circular(circular.random_circular_graph_with_girth(n, g), n, g)
+
+    def test_even_threshold_path_construction(self):
+        # Include both intact paths and paths split across the ring.
+        for n, marks, t in [(60, 72, 4), (58, 52, 6), (110, 100, 6)]:
+            with self.subTest(n=n, t=t):
+                graph, hint = circular.circular_graph_with_unmarked_paths(n, marks, t)
+                self.assert_circular(graph, n, t + 1)
+                self.assertFalse(has_small_nonlocal_cut(graph, t))
+                solution = GraphMarker(graph, num_marks=marks).find_solution(t, unmarked_hint=hint)
+                self.assertEqual(sum(solution.values()), marks)
+                self.assertEqual({tuple(sorted(e)) for e in hint}, {e for e, m in solution.items() if not m})
+
+                forest = nx.Graph()
+                forest.add_nodes_from(graph)
+                forest.add_edges_from(hint)
+                self.assertTrue(nx.is_forest(forest))
+                sizes = {v: len(c) for c in nx.connected_components(forest) for v in c}
+                s = t // 2 - 1
+                self.assertEqual(set(sizes.values()), {s, s + 1})
+                for u, v in graph.edges:
+                    if sizes[u] == sizes[v] == s:
+                        self.assertTrue(forest.has_edge(u, v))
 
     def test_periodic_search(self):
         for n, g in [(40, 8), (60, 9), (80, 10)]:

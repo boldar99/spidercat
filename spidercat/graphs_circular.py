@@ -433,6 +433,80 @@ def _has_small_nonlocal_cut(G, T):
     return _find_t_non_local_cut(G, T) is not None
 
 
+def _pair_chords(G, left, right, count, T):
+    """Consume shuffled endpoints, rejecting chords that create a cycle of length <= T."""
+    chords = []
+    for _ in range(count):
+        u = left.pop()
+        blocked = nx.single_source_shortest_path_length(G, u, cutoff=T - 1)
+        for j in range(len(right) - 1, -1, -1):
+            if right[j] not in blocked:
+                v = right.pop(j)
+                G.add_edge(u, v)
+                chords.append((u, v))
+                break
+        else:
+            return None
+    return chords
+
+
+def circular_graph_with_unmarked_paths(N: int, num_marks: int, T: int, max_tries: int = 100):
+    """Build a circular cubic graph together with a marking candidate for T=4, 6 or 8.
+
+    Partition the vertices into unmarked paths of s and s+1 vertices, where
+    2s = T-2. Keep distinct short paths nonadjacent. A connected set of at
+    most 2s vertices then contains at most one complete path, so it touches
+    at least its size minus one unmarked edges, as required for local cuts.
+    """
+    if T not in (4, 6, 8) or not graph_exists_with_girth(N, T + 1):
+        return None
+    s = T // 2 - 1
+    # A forest of k paths leaves 3N/2 - (N-k) marked edges.
+    k = num_marks - N // 2
+    short_count = (s + 1) * k - N
+    long_count = k - short_count
+    # Separate short paths on the ring by splitting some long paths into
+    # two segments. Each split uses an unmarked chord to rejoin the pieces.
+    splits = max(0, short_count - long_count)
+    spare = (s + 1) * long_count - 2 * splits - s * short_count
+    if short_count < 0 or splits > long_count or spare < 0:
+        return None
+
+    for _ in range(max_tries):
+        G = nx.cycle_graph(N)
+        unmarked = []
+        short, long, heads, tails = [], [], [], []
+        # Each entry specifies a ring segment and where to put its first
+        # vertex. Only heads and tails require an unmarked chord.
+        segments = ([(s + 1, long)] * (long_count - splits)
+                    + [(1, heads)] * splits + [(s, tails)] * splits)
+        random.shuffle(segments)
+        start = 0
+        for i, (size, endpoints) in enumerate(segments):
+            if i < short_count:
+                short.extend(range(start, start + s))
+                unmarked.extend((u, u + 1) for u in range(start, start + s - 1))
+                start += s
+            endpoints.append(start)
+            long.extend(range(start + 1, start + size))
+            unmarked.extend((u, u + 1) for u in range(start, start + size - 1))
+            start += size
+
+        for pool in (heads, tails, long, short):
+            random.shuffle(pool)
+        joins = _pair_chords(G, heads, tails, splits, T)
+        if joins is None:
+            continue
+        # Reserve one long-path endpoint for each short-path vertex.
+        if _pair_chords(G, long, long, spare // 2, T) is None:
+            continue
+        if _pair_chords(G, short, long, len(short), T) is None:
+            continue
+        if not has_small_nonlocal_cut(G, T):
+            return G, unmarked + joins
+    return None
+
+
 def random_circular_cubic_graph_with_no_T_nonlocal_cut(N: int, T: int, max_iter: int = 100) -> nx.Graph | None:
     """Check at most max_iter candidates, repairing failed cuts or restarting."""
     known = known_cubic_graph(N, T + 1, circular=True)

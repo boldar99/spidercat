@@ -2,30 +2,30 @@ from __future__ import annotations
 
 import json
 import math
-import typing
 import warnings
 from collections import defaultdict
-from joblib import delayed, Parallel
 from pathlib import Path
 
+from joblib import cpu_count, delayed, Parallel
 import networkx as nx
 import numpy as np
+import stim
 
 from spidercat.circuit_extraction import unflagged_cat, one_flagged_cat, \
     cat_state_6, extract_circuit_rooted
 from spidercat.draw import draw_spanning_forest_solution
 from spidercat.graphs_amsterdam import construct_prime_inverse_graph, construct_special_marked_graph
-from spidercat.graphs_circular import random_circular_cubic_graph_with_no_T_nonlocal_cut
+from spidercat.graphs_circular import (
+    circular_graph_with_unmarked_paths,
+    random_circular_cubic_graph_with_no_T_nonlocal_cut,
+)
 from spidercat.graphs_random import generate_3regular_graph_with_no_nonlocal_t_cut
 from spidercat.nonlocal_cut import has_small_nonlocal_cut
 from spidercat.markings import GraphMarker
 from spidercat.markings import find_marking_property_violation
 from spidercat.spanning_tree import build_trivial_spanning_forest, build_min_diameter_spanning_tree, \
     match_forest_leaves_to_marked_edges, find_min_height_roots
-from spidercat.utils import load_solution_triplet, get_assets_dir
-
-if typing.TYPE_CHECKING:
-    import stim
+from spidercat.utils import graph_exists_with_girth, load_solution_triplet, get_assets_dir
 
 cwd = Path(__file__).parent
 
@@ -97,13 +97,21 @@ def minimum_number_of_flags(n, t, p=1):
 def cat_state_FT_circular(
         num_marks, num_vertices, T, ps, max_iter_graph=100_000, max_new_graphs=25
 ) -> tuple[nx.Graph, dict[int, nx.Graph], dict] | None:
-    for _ in range(max_new_graphs):
-        G = random_circular_cubic_graph_with_no_T_nonlocal_cut(num_vertices, T, max_iter=max_iter_graph)
-        if G is None:
-            continue
+    for attempt in range(max_new_graphs):
+        # Try constructing a compatible marking before solving on arbitrary graphs.
+        candidate = None
+        if attempt == 0 and T in (4, 6, 8):
+            candidate = circular_graph_with_unmarked_paths(num_vertices, num_marks, T, min(max_iter_graph, 100))
+        if candidate is not None:
+            G, hint = candidate
+        else:
+            G = random_circular_cubic_graph_with_no_T_nonlocal_cut(num_vertices, T, max_iter=max_iter_graph)
+            if G is None:
+                continue
+            hint = None
 
         marker = GraphMarker(G, num_marks=num_marks)
-        marks = marker.find_solution(T)
+        marks = marker.find_solution(T, unmarked_hint=hint)
         if marks is not None:
             break
     else:
@@ -177,6 +185,9 @@ def cat_state_FT(
 
     E, N = minimum_E_and_V(n, T)
 
+    # Check the target order before reusing metadata from a larger graph.
+    if t != math.inf and not graph_exists_with_girth(N, T + 1):
+        return {}
     if not replace and (get_assets_dir() / "circuits_data" / f"cat_state_t{t}_n{n}_p1.json").is_file():
         G, _, M, _ = load_solution_triplet(n, t, 1)
         forest = build_trivial_spanning_forest(G, M)
@@ -185,8 +196,11 @@ def cat_state_FT(
     elif t == math.inf:
         solution_triplet = cat_state_FT_prime_inverse(n * 2 + 3, ps)
     else:
-        solution_triplet = cat_state_FT_circular(n, N, T, ps, max_new_graphs=50, max_iter_graph=1_000)
-        if solution_triplet is None:
+        # High-girth searches can exhaust a full LCF budget on every restart.
+        # Bound both loops and keep the cycle needed by the odd-T construction.
+        attempts, iterations = (4, 4) if T >= 9 else (100, 1_000)
+        solution_triplet = cat_state_FT_circular(n, N, T, ps, max_new_graphs=attempts, max_iter_graph=iterations)
+        if solution_triplet is None and T < 9:
             solution_triplet = cat_state_FT_random(n, N, T, ps, max_new_graphs=500)
     if solution_triplet is None:
         return {}
@@ -262,8 +276,8 @@ if __name__ == "__main__":
     init_circuits_folder()
 
     PS = (1,)
-    N = 50
-    TS = [4, 5, 6, 7]
+    N = 100
+    TS = [4, 5, 6, 7, 8, 9, 10, 11]
 
     print("Generating cat-state preparation circuits with optimal number of flags for given n and t")
     print()
@@ -273,20 +287,19 @@ if __name__ == "__main__":
 
     ns = range(3, N + 1)
 
-    print('t\\n |', end=' ')
+    print('t\\n  |', end=' ')
     for f in ns:
         print(f if f > 9 else f' {f}', end=' ')
     print()
     print("-" * 3 * (len(ns) + 2))
 
-    # for t in range(3, T + 1):
+    workers = min(len(ns), cpu_count(only_physical_cores=True))
     for t in TS:
-        print(f"t={t} |", end=' ', flush=True)
+        print(f"t={t:<2} |", end=' ', flush=True)
 
-        # results_generator = (process_cell(n, t, PS, replace=False) for n in ns)
-
+        # Dispatch individually because search times vary widely. Yield in column order.
         results_generator = Parallel(
-            n_jobs=16, backend="multiprocessing", batch_size=16, max_nbytes=None, return_as="generator"
+            n_jobs=workers, batch_size=1, max_nbytes=None, return_as="generator"
         )(delayed(process_cell)(n, t, PS, replace=False) for n in ns)
         for cell_str in results_generator:
             print(cell_str, end='', flush=True)
