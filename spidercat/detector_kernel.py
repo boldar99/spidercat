@@ -10,7 +10,38 @@ import networkx as nx
 import numpy as np
 import stim
 
+from spidercat._elimination import DEFAULT_FACTOR_BYTES, InternalPlan, bins
 from spidercat.fault_analysis import EdgeProbabilities, GraphDEM, fold_mask
+
+
+def _check_limit(value: int | None, name: str) -> None:
+    if value is not None and (not isinstance(value, int) or value < 0):
+        raise ValueError(f"{name} must be a nonnegative integer.")
+
+
+@dataclass(frozen=True)
+class WeightDistribution:
+    """Joint masses by folded weight, optionally ending in a pooled tail."""
+
+    joint_probabilities: np.ndarray
+    threshold: int | None
+
+    @property
+    def acceptance_probability(self) -> float:
+        return float(self.joint_probabilities.sum())
+
+    @property
+    def conditional_probabilities(self) -> np.ndarray:
+        if self.acceptance_probability == 0:
+            raise ValueError("Cannot condition on zero acceptance probability.")
+        return self.joint_probabilities / self.acceptance_probability
+
+    def probability_above(self, t: int) -> float:
+        """Return P(b > t | accepted), summing the small tail directly."""
+        _check_limit(t, "t")
+        if self.threshold is not None and t > self.threshold:
+            raise ValueError("Cannot split the pooled tail above the stored threshold.")
+        return float(self.conditional_probabilities[t + 1 :].sum())
 
 
 @dataclass(frozen=True)
@@ -23,6 +54,7 @@ class BoundaryDistribution:
 
     mark_nodes: tuple[int, ...]
     joint_probabilities: np.ndarray
+
     @property
     def omitted_probability(self) -> float:
         return 0.0
@@ -91,10 +123,51 @@ class DetectorKernel:
     basis_masks: tuple[int, ...]
     _edge_axes: tuple[tuple[int, ...], ...]
     _elimination_order: tuple[int, ...]
+    _internal: InternalPlan
 
     @property
     def dimension(self) -> int:
         return len(self.basis_masks)
+
+    def factor_bytes(self, threshold: int | None = None, *, fixed_mask: bool = False) -> int:
+        """Largest single product for weights or one specified mask, excluding overhead."""
+        _check_limit(threshold, "threshold")
+        return self._internal.factor_bytes(threshold, fixed_mask)
+
+    def weight_distribution(
+        self,
+        probabilities: EdgeProbabilities = 0.001,
+        *,
+        threshold: int | None = None,
+        max_factor_bytes: int = DEFAULT_FACTOR_BYTES,
+    ) -> WeightDistribution:
+        """Sum all accepted fault orders by folded weight, with an optional exact tail."""
+        _check_limit(threshold, "threshold")
+        n = self.dem.num_qubits
+        if threshold is not None and threshold > n // 2:
+            raise ValueError("threshold must be at most floor(n/2).")
+        rates = self.dem.edge_probabilities(probabilities)
+        factors = self._internal.internal_factors(rates) + self._internal.boundary_factors(rates)
+        mass = self._internal.contract(factors, max_factor_bytes, threshold)
+        folded = np.zeros(n // 2 + 1 if threshold is None else threshold + 2)
+        for ones, probability in zip(bins(n, threshold), mass, strict=True):
+            weight = min(ones, n - ones)
+            if threshold is not None and weight > threshold:
+                weight = -1
+            folded[weight] += probability  # -1 denotes the pooled tail.
+        return WeightDistribution(folded, threshold)
+
+    def failure_probability(
+        self,
+        probabilities: EdgeProbabilities = 0.001,
+        *,
+        threshold: int,
+        max_factor_bytes: int = DEFAULT_FACTOR_BYTES,
+    ) -> float:
+        """Conditional Z-readout failure rate, including all atomic fault orders."""
+        return self.weight_distribution(
+            probabilities, threshold=threshold, max_factor_bytes=max_factor_bytes
+        ).probability_above(threshold)
 
     def iter_faults(self) -> Iterator[tuple[int, int]]:
         """Yield (edge mask, unfolded boundary mask) once per accepted pattern.
@@ -162,6 +235,19 @@ class DetectorKernel:
         return BoundaryDistribution(self.dem.mark_nodes, joint)
 
 
+def _elimination_order(graph: nx.Graph, hidden: set[int]) -> tuple[int, ...]:
+    """Greedy minimum degree with fill edges. Consumes a private graph copy."""
+    graph.add_nodes_from(hidden)
+    order = []
+    while hidden:
+        vertex = min(hidden, key=lambda i: (graph.degree[i], i))
+        graph.add_edges_from(combinations(list(graph[vertex]), 2))
+        graph.remove_node(vertex)
+        hidden.remove(vertex)
+        order.append(vertex)
+    return tuple(order)
+
+
 def compute_detector_kernel(dem: GraphDEM) -> DetectorKernel:
     """Build the full detector kernel of a connected SpiderCat graph.
 
@@ -204,15 +290,9 @@ def compute_detector_kernel(dem: GraphDEM) -> DetectorKernel:
             "Expected the cycle detectors and rooted boundary masks of build_graph_dem()."
         )
 
-    # Plan a low-degree elimination order once. Eliminating a vertex creates
-    # a joint factor on its remaining neighbours, represented by a clique.
-    graph.add_nodes_from(side.values())
-    hidden = set(side.values())
-    order = []
-    while hidden:
-        vertex = min(hidden, key=lambda i: (graph.degree[i], i))
-        graph.add_edges_from(combinations(list(graph[vertex]), 2))
-        graph.remove_node(vertex)
-        hidden.remove(vertex)
-        order.append(vertex)
-    return DetectorKernel(dem, tuple(basis), tuple(scopes), tuple(order))
+    # Counting or pinning the outputs removes the boundary axes up front.
+    internal_graph = graph.subgraph(side.values()).copy()
+    internal_order = _elimination_order(internal_graph, set(side.values()))
+    internal = InternalPlan(n, tuple(scopes), internal_order)
+    dense_order = _elimination_order(graph, set(side.values()))
+    return DetectorKernel(dem, tuple(basis), tuple(scopes), dense_order, internal)

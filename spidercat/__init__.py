@@ -1,6 +1,7 @@
 from spidercat.detector_kernel import (
     BoundaryDistribution,
     DetectorKernel,
+    WeightDistribution,
     compute_detector_kernel,
 )
 from spidercat.fault_analysis import (
@@ -43,6 +44,7 @@ __all__ = [
     "PrecomputedFaultTable",
     "SimulatedAnnealingResult",
     "WeightCandidate",
+    "WeightDistribution",
     "WeightSpace",
     "build_graph_dem",
     "build_weight_space",
