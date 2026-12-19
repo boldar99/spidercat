@@ -45,12 +45,28 @@ def known_cubic_graph(N: int, target_girth: int, *, circular: bool = False) -> n
         return nx.generators.pappus_graph()
     if target_girth <= 7 and N == 24:
         return nx.LCF_graph(24, [-12, 7, -7], 8)  # McGee graph
+    if target_girth == 7 and N == 30:
+        # The Tutte–Coxeter graph cannot accommodate 27 marks at T=6.
+        # Use the girth-seven witness from cat_state_t6_n27_p1 instead.
+        return nx.LCF_graph(30, [
+            -14, 7, -9, 11, -7, 12, -12, 13, -7, -13, 8, 11, -13, 12, -11,
+            6, 14, -12, -8, 9, -13, -6, -11, 9, 12, -12, 13, 7, -9, 13,
+        ], 1)
     if target_girth <= 8 and N == 30:
         return nx.LCF_graph(30, [-13, -9, 7, -7, 9, 13], 5)  # Tutte–Coxeter graph
+    if target_girth == 8 and N == 34:
+        # LCF found by the circular search. There is only one such graph up to isomorphism.
+        return nx.LCF_graph(34, [
+            -13, -9, 15, 9, -9, 15, -15, 9, -9, -15, 9, 13, -9, -15, 13, 7, -9,
+            -15, 13, -9, -15, 13, -7, 7, -13, 15, 9, -13, 15, 9, -7, -13, 15, 9,
+        ], 1)
     if target_girth <= 10 and N == 70:
         return nx.LCF_graph(70, _BALABAN_10_LCF, 1)
     if target_girth <= 11 and N == 112:
         return nx.LCF_graph(112, _BALABAN_11_LCF, 1)
     if target_girth <= 12 and N == 126:
         return nx.LCF_graph(126, _TUTTE_12_LCF, 7)
+    if target_girth == 11 and N == 140:
+        # Periodic LCF search, verified for T=10 and 100 marks.
+        return nx.LCF_graph(140, [-13, 38, -28, -37, 28, -57, 37, 13, 57, -38], 14)
     return None

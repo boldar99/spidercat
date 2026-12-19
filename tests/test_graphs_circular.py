@@ -22,7 +22,7 @@ class CircularGraphTests(unittest.TestCase):
         self.assertGreaterEqual(nx.girth(graph), min_girth)
 
     def test_known_graphs_are_shared_and_fresh(self):
-        for n, g in [(14, 6), (18, 6), (24, 7), (30, 8), (70, 10), (112, 11), (126, 12)]:
+        for n, g in [(14, 6), (18, 6), (24, 7), (30, 8), (34, 8), (70, 10), (112, 11), (126, 12)]:
             with self.subTest(n=n), patch.object(circular, "_search_lcf", side_effect=AssertionError):
                 expected = generate_3regular_graph_with_no_nonlocal_t_cut(n, g - 1)
                 graph = circular.random_circular_graph_with_girth(n, g)
@@ -32,6 +32,13 @@ class CircularGraphTests(unittest.TestCase):
                 other = circular.random_circular_cubic_graph_with_no_T_nonlocal_cut(n, g - 1)
                 self.assertTrue(nx.utils.graphs_equal(other, expected))
                 self.assertIsNone(circular.random_circular_graph_with_girth(n, g + 1))
+
+    def test_girth_eight_gap(self):
+        with patch.object(circular, "_search_lcf", side_effect=AssertionError):
+            self.assertIsNone(circular.random_circular_graph_with_girth(32, 8))
+        with patch("spidercat.graphs_random.generate_3_regular_high_girth", side_effect=AssertionError):
+            self.assertIsNone(generate_3regular_graph_with_no_nonlocal_t_cut(32, 7))
+        self.assertTrue(circular.graph_exists_with_girth(32, 7))
 
     def test_petersen_exception_and_small_graphs(self):
         self.assertIsNone(circular.random_circular_graph_with_girth(10, 5))

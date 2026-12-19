@@ -24,6 +24,9 @@ def graph_exists_with_girth(N, girth):
     if girth >= 6 and N < 14: return False
     if girth >= 7 and N < 24: return False
     if girth >= 8 and N < 30: return False
+    # The cubic graph census has a gap between orders 30 and 34 at girth 8.
+    # https://houseofgraphs.org/Cubic
+    if girth >= 8 and N == 32: return False
     if girth >= 9 and N < 58: return False
     if girth >= 10 and N < 70: return False
     if girth >= 11 and N < 112: return False
