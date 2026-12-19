@@ -57,3 +57,14 @@ class WeightTests(unittest.TestCase):
         np.testing.assert_allclose(kernel.weight_distribution(0.5).joint_probabilities, [0.5])
         with self.assertRaisesRegex(ValueError, "zero acceptance"):
             kernel.failure_probability(1, threshold=0)
+
+    def test_large_output_can_be_planned_without_allocation(self):
+        graph = nx.path_graph(80)
+        nx.set_node_attributes(graph, True, "is_mark")
+        kernel = compute_detector_kernel(build_graph_dem(graph, graph))
+        self.assertGreaterEqual(kernel.dense_factor_bytes(), 8 << 80)
+        self.assertLess(kernel.factor_bytes(threshold=3), 1024)
+        with self.assertRaisesRegex(ValueError, "max_factor_bits"):
+            kernel.evaluate()
+        weights = kernel.weight_distribution(threshold=3)
+        self.assertAlmostEqual(weights.acceptance_probability, 1)

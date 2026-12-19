@@ -38,6 +38,9 @@ class IrreducibleTests(unittest.TestCase):
         self.assertEqual((plan.num_supports, plan.num_classes), (10642, 4068))
         filtered = kernel.irreducible_faults(max_fault_weight=6, max_excess_fault_weight=0)
         self.assertEqual(filtered.num_classes, 823)
+        # Together these caps imply k <= 3, so no high-order search is needed.
+        low = kernel.irreducible_faults(max_boundary_weight=3, max_excess_fault_weight=0)
+        self.assertEqual(low.num_classes, 50)
         for mask, supports in filtered.supports.items():
             self.assertEqual(
                 supports, [s for s in plan.supports[mask] if len(s) <= mask.bit_count()]

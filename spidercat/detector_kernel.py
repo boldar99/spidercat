@@ -10,7 +10,12 @@ from itertools import combinations
 import networkx as nx
 import numpy as np
 
-from spidercat._elimination import DEFAULT_FACTOR_BYTES, Conditional, InternalPlan, bins
+from spidercat._elimination import (
+    DEFAULT_FACTOR_BYTES,
+    Conditional,
+    EliminationPlan,
+    bins,
+)
 from spidercat._supports import accepted_supports, boundary_mask
 from spidercat.distributions import (
     BoundaryDistribution,
@@ -20,22 +25,6 @@ from spidercat.distributions import (
 )
 from spidercat.fault_analysis import EdgeProbabilities, GraphDEM, fold_mask
 from spidercat.irreducible import IrreducibleFaults, irreducible_supports
-
-# Factor axes are sorted kernel-coordinate indices. A missing axis broadcasts.
-_Factor = tuple[tuple[int, ...], np.ndarray]
-
-
-def _multiply(factors: list[_Factor], max_factor_bits: int) -> _Factor:
-    axes = tuple(sorted({i for scope, _ in factors for i in scope}))
-    if len(axes) > max_factor_bits:
-        raise ValueError(
-            f"Need a factor with {len(axes)} bits (2**{len(axes)} float64 entries), "
-            f"exceeding max_factor_bits={max_factor_bits}."
-        )
-    product = np.ones((2,) * len(axes))
-    for scope, values in factors:
-        product *= values.reshape(tuple(2 if i in scope else 1 for i in axes))
-    return axes, product
 
 
 @dataclass(frozen=True)
@@ -49,9 +38,8 @@ class DetectorKernel:
 
     dem: GraphDEM
     basis_masks: tuple[int, ...]
-    _edge_axes: tuple[tuple[int, ...], ...]
-    _elimination_order: tuple[int, ...]
-    _internal: InternalPlan
+    _dense: EliminationPlan
+    _internal: EliminationPlan
 
     @property
     def dimension(self) -> int:
@@ -79,6 +67,11 @@ class DetectorKernel:
         limit = self.dem.num_detectors + 1
         if max_fault_weight is not None:
             limit = min(limit, max_fault_weight)
+        if max_excess_fault_weight is not None:
+            max_b = self.dem.num_qubits // 2
+            if max_boundary_weight is not None:
+                max_b = min(max_b, max_boundary_weight)
+            limit = min(limit, max_b + max_excess_fault_weight)
         groups = {}
         count = 0
         for support in irreducible_supports(self.dem, limit, max_search_entries):
@@ -102,7 +95,7 @@ class DetectorKernel:
     ) -> float:
         """Boundary faults cannot trigger detectors, so sum just the internal factors."""
         rates = self.dem.edge_probabilities(probabilities)
-        factors = self._internal.internal_factors(rates)
+        factors = self._internal.edge_factors(rates)
         return float(self._internal.contract(factors, max_factor_bytes)[0])
 
     def sample_accepted(
@@ -120,10 +113,10 @@ class DetectorKernel:
         space, while the returned array stores all requested rows.
         """
         _check_limit(shots, "shots")
-        if batch_size <= 0:
+        if not isinstance(batch_size, int) or batch_size <= 0:
             raise ValueError("batch_size must be positive.")
         rates = self.dem.edge_probabilities(probabilities)
-        factors = self._internal.internal_factors(rates)
+        factors = self._internal.edge_factors(rates)
         steps: list[Conditional] = []
         acceptance = self._internal.contract(factors, max_factor_bytes, conditionals=steps)
         if acceptance[0] == 0:
@@ -142,7 +135,7 @@ class DetectorKernel:
                 sides[step.vertex] = (rng.random(len(batch)) < p).astype(np.int8)
 
             for bit, edge in enumerate(self.dem.boundary_edge_indices):
-                axes = self._edge_axes[edge]
+                axes = self._internal.edge_axes[edge]
                 side = sides[axes[1]] if len(axes) == 2 else 0
                 batch[:, bit] = side ^ (rng.random(len(batch)) < rates[edge])
 
@@ -152,6 +145,10 @@ class DetectorKernel:
                 flip = (2 * weight > n) | ((2 * weight == n) & batch[:, -1])
                 batch ^= flip[:, None]
         return samples
+
+    def dense_factor_bytes(self) -> int:
+        """Largest dense product in bytes, including any retained output axes."""
+        return self._dense.factor_bytes(keep_outputs=True)
 
     def factor_bytes(self, threshold: int | None = None, *, fixed_mask: bool = False) -> int:
         """Largest single product for weights or one specified mask, excluding overhead."""
@@ -171,7 +168,7 @@ class DetectorKernel:
         if threshold is not None and threshold > n // 2:
             raise ValueError("threshold must be at most floor(n/2).")
         rates = self.dem.edge_probabilities(probabilities)
-        factors = self._internal.internal_factors(rates) + self._internal.boundary_factors(rates)
+        factors = self._internal.edge_factors(rates) + self._internal.boundary_factors(rates)
         mass = self._internal.contract(factors, max_factor_bytes, threshold)
         folded = np.zeros(n // 2 + 1 if threshold is None else threshold + 2)
         for ones, probability in zip(bins(n, threshold), mass, strict=True):
@@ -251,29 +248,12 @@ class DetectorKernel:
                 f"exceeding max_factor_bits={max_factor_bits}."
             )
 
-        # An edge fires iff its endpoints disagree. The root is pinned to 0.
-        factors: list[_Factor] = []
-        for axes, p in zip(self._edge_axes, probs):
-            if len(axes) == 2:
-                values = np.array([[1 - p, p], [p, 1 - p]])
-            elif len(axes) == 1:
-                values = np.array([1 - p, p])
-            else:
-                values = np.asarray(1 - p)  # A loop cannot cross a cut.
-            factors.append((axes, values))
-
-        # Sum out hidden vertices locally. Each sum replaces only the factors
-        # touching that vertex, retaining correlations among its neighbours.
-        for vertex in self._elimination_order:
-            incident = [f for f in factors if vertex in f[0]]
-            factors = [f for f in factors if vertex not in f[0]]
-            axes, product = _multiply(incident, max_factor_bits)
-            remaining = tuple(i for i in axes if i != vertex)
-            factors.append((remaining, product.sum(axis=axes.index(vertex))))
-
-        _, result = _multiply(factors, max_factor_bits)
-        # Axis zero is the least significant boundary bit.
-        joint = result.ravel(order="F")
+        if self.dense_factor_bytes() > 8 << max_factor_bits:
+            raise ValueError(f"Intermediate product exceeds max_factor_bits={max_factor_bits}.")
+        factors = self._dense.edge_factors(probs, keep_outputs=True)
+        result = self._dense.contract(factors, 8 << max_factor_bits)
+        # Drop the singleton count axis. Output axis zero is the least significant bit.
+        joint = result[0].ravel(order="F")
         for low in range(len(joint) // 2):
             keep = fold_mask(low, self.dem.num_qubits)
             drop = keep ^ (len(joint) - 1)
@@ -285,7 +265,7 @@ class DetectorKernel:
         self, rates, masks, boundary_limit, fault_limit, max_bytes, max_classes, max_search_entries
     ):
         n = self.dem.num_qubits
-        internal = self._internal.internal_factors(rates)
+        internal = self._internal.edge_factors(rates)
         acceptance = float(self._internal.contract(internal, max_bytes)[0])
         selected = None
         if masks is not None:
@@ -421,6 +401,7 @@ def compute_detector_kernel(dem: GraphDEM) -> DetectorKernel:
     # Counting or pinning the outputs removes the boundary axes up front.
     internal_graph = graph.subgraph(side.values()).copy()
     internal_order = _elimination_order(internal_graph, set(side.values()))
-    internal = InternalPlan(n, tuple(scopes), internal_order)
+    internal = EliminationPlan(n, tuple(scopes), internal_order)
     dense_order = _elimination_order(graph, set(side.values()))
-    return DetectorKernel(dem, tuple(basis), tuple(scopes), dense_order, internal)
+    dense = EliminationPlan(n, internal.edge_axes, dense_order)
+    return DetectorKernel(dem, tuple(basis), dense, internal)

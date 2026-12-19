@@ -1,4 +1,4 @@
-"""Eliminate internal vertex bits without materialising a table of output masks.
+"""Eliminate internal vertex bits, keeping either output axes or counts.
 
 A factor has one leading count axis followed by sorted binary vertex axes.
 The count axis has length one for ordinary (scalar-valued) factors.
@@ -63,6 +63,13 @@ def _multiply(factors: list[Factor], threshold: int | None, max_bytes: int) -> F
     if size > max_bytes:
         raise MemoryError(f"Factor needs {size} bytes, exceeding max_factor_bytes={max_bytes}.")
 
+    if legs == 0:
+        # Dense tables and fixed-mask queries have no count variable.
+        values = np.ones((1,) + (2,) * len(axes))
+        for factor in factors:
+            values *= factor.aligned(axes)
+        return Factor(axes, values)
+
     # Multiply the scalars first so they don't repeatedly scale a large histogram.
     values = np.ones((1,) * (len(axes) + 1))
     processed = 0
@@ -82,18 +89,20 @@ class Conditional:
 
 
 @dataclass(frozen=True)
-class InternalPlan:
+class EliminationPlan:
     """Kernel coordinates 0..n-1 are output bits. The rest label free vertices."""
 
     n: int
     edge_axes: tuple[tuple[int, ...], ...]
     order: tuple[int, ...]
 
-    def factor_bytes(self, threshold: int | None, fixed_mask: bool) -> int:
+    def factor_bytes(
+        self, threshold: int | None = None, fixed_mask: bool = False, *, keep_outputs: bool = False
+    ) -> int:
         """Dry run with scopes and leg counts only. Several factors can coexist."""
         scopes = []
         for axes in self.edge_axes:
-            boundary = bool(axes and axes[0] < self.n)
+            boundary = bool(not keep_outputs and axes and axes[0] < self.n)
             scopes.append((set(axes[1:] if boundary else axes), int(boundary and not fixed_mask)))
 
         largest = 8
@@ -107,11 +116,11 @@ class InternalPlan:
                 scopes.append((axes - {v}, legs))
         return largest
 
-    def internal_factors(self, rates: list[float]) -> list[Factor]:
-        """Internal fault = XOR of endpoint sides. Pin the root to zero."""
+    def edge_factors(self, rates: list[float], *, keep_outputs: bool = False) -> list[Factor]:
+        """Bernoulli factors for internal edges and optionally explicit output bits."""
         factors = []
         for axes, p in zip(self.edge_axes, rates, strict=True):
-            if axes and axes[0] < self.n:
+            if not keep_outputs and axes and axes[0] < self.n:
                 continue
             if len(axes) == 2:
                 values = np.array([[1 - p, p], [p, 1 - p]])
@@ -170,7 +179,7 @@ class InternalPlan:
         *,
         conditionals: list[Conditional] | None = None,
     ) -> np.ndarray:
-        """Sum over internal sides. Only the count axis remains."""
+        """Sum over internal sides. Any explicit output axes follow the count axis."""
         for v in self.order:
             incident = [f for f in factors if v in f.axes]
             factors = [f for f in factors if v not in f.axes]
@@ -184,4 +193,6 @@ class InternalPlan:
                 probability = np.divide(one, values[0], out=np.zeros_like(one), where=values[0] > 0)
                 conditionals.append(Conditional(v, remaining, probability))
             factors.append(Factor(remaining, values, product.legs))
+            # Release this product before allocating the next, potentially wider one.
+            del product, incident
         return _multiply(factors, threshold, max_bytes).values
